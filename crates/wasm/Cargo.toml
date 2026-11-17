@@ -35,7 +35,6 @@ web-sys = { version = "0.3", features = [
     "MouseEvent",
     "Performance",
     "Response",
-    "Node",
     "TextMetrics",
     "WebSocket",
     "Window",

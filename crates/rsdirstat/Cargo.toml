@@ -24,16 +24,23 @@ include = ["src/**/*", "dist/**/*", "LICENSE"]
 rsdirstat-core.workspace = true
 rsdirstat-protocol.workspace = true
 anyhow.workspace = true
-axum = { version = "0.8", features = ["ws"] }
+# No default features: the server takes no JSON, form or query extractors and logs no tracing spans.
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
 clap.workspace = true
 getrandom = "0.3"
 mimalloc = "0.1"
-open = "5"
+# On Windows, open the browser with ShellExecuteExW rather than by starting PowerShell.
+open = { version = "5", features = ["shellexecute-on-windows"] }
 parking_lot = "0.12"
-rust-embed = { version = "8", features = ["mime-guess"] }
+# `deterministic-timestamps`: nothing reads the bundle's file times, and without them the binary
+# doesn't change with every `trunk build`.
+rust-embed = { version = "8", features = ["mime-guess", "deterministic-timestamps"] }
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "parking_lot"] }
-tower-http = { version = "0.7", features = ["compression-br", "compression-gzip", "compression-zstd"] }
+# gzip only: every browser offers it to plain-http localhost (WebKit offers nothing else), and on the
+# bundle it's within a few percent of brotli and zstd. Those two added 1.5 MB to the binary, and zstd
+# a C build.
+tower-http = { version = "0.7", features = ["compression-gzip"] }
 
 [dev-dependencies]
 playwright-rs = { version = "0.21", features = ["screenshot-diff"] }

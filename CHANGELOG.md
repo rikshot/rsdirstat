@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The binary is about a third smaller (2.8 MB instead of 4.3 on macOS): the server compresses
+  the page with gzip only, which every browser accepts, rather than also with brotli and zstd.
+  Building from source no longer compiles zstd's C code.
+- `--help` wraps its descriptions at the terminal's width.
+- On Windows, the browser is opened through the shell directly instead of by starting
+  PowerShell.
+
 ### Security
 
 - The test suite's dependencies are updated past GHSA-m665-v7pm-7grj (`zip`). rsdirstat itself

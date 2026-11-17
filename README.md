@@ -166,8 +166,8 @@ instead of embedding it, so run `trunk watch` (rebuilds on change) alongside
 
 Only the native platform scanner is compiled in: each scanner crate is empty on any other OS.
 Release binaries are built natively on each platform by the release workflow. Cross-compiling
-needs a C cross-compiler for the target as well as the Rust target, because `mimalloc` and
-`zstd` are C libraries.
+needs a C cross-compiler for the target as well as the Rust target, because `mimalloc` is a C
+library.
 
 ## Development
 

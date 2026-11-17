@@ -20,7 +20,8 @@ rsdirstat-macos = { path = "crates/macos", version = "0.2.0" }
 rsdirstat-linux = { path = "crates/linux", version = "0.2.0" }
 rsdirstat-windows = { path = "crates/windows", version = "0.2.0" }
 anyhow = "1"
-clap = { version = "4", features = ["derive"] }
+# `wrap_help`: help wraps at the terminal's width; some option descriptions run past 150 columns.
+clap = { version = "4", features = ["derive", "wrap_help"] }
 dashmap = { version = "6", features = ["inline"] }
 libc = "0.2.190"
 
