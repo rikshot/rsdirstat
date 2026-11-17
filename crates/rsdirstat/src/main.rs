@@ -649,12 +649,58 @@ async fn static_handler(uri: Uri) -> Response {
     };
     match Assets::get(path) {
         Some(content) => {
+            let policy = path
+                .ends_with(".html")
+                .then(|| HeaderValue::try_from(page_policy(&String::from_utf8_lossy(&content.data))));
             // Content-type is baked in at compile time by rust-embed's `mime-guess` feature.
             let mime = content.metadata.mimetype().to_owned();
-            ([(header::CONTENT_TYPE, mime)], content.data).into_response()
+            let mut response = ([(header::CONTENT_TYPE, mime)], content.data).into_response();
+            if let Some(Ok(policy)) = policy {
+                response.headers_mut().insert(header::CONTENT_SECURITY_POLICY, policy);
+            }
+            response
         }
         None => (StatusCode::NOT_FOUND, "Not Found").into_response(),
     }
+}
+
+/// The page's Content-Security-Policy. Scripts only from this server: the bundle, trunk's inline
+/// loader (allowed by its hash, so no other inline script runs) and the WebAssembly the bundle
+/// compiles; styles only from its stylesheet; no plugins, `<base>` or form posts; never in a frame
+/// (see `deny_framing`). Defence in depth: should markup ever get into the page, it can't run
+/// anything. Taken from the page being served, so it holds for whatever `trunk build` put in it.
+fn page_policy(html: &str) -> String {
+    use sha2::Digest as _;
+    let mut script_src = String::from("'self' 'wasm-unsafe-eval'");
+    for script in inline_scripts(html) {
+        // The browser hashes the script as parsed, and HTML parsing turns CRLF and CR into LF.
+        let script = script.replace("\r\n", "\n").replace('\r', "\n");
+        let hash = data_encoding::BASE64.encode(&sha2::Sha256::digest(script));
+        script_src.push_str(&format!(" 'sha256-{hash}'"));
+    }
+    format!(
+        "script-src {script_src}; style-src 'self'; object-src 'none'; base-uri 'none'; \
+         form-action 'none'; frame-ancestors 'none'"
+    )
+}
+
+/// The text of each `<script>` in `html` that has no `src`.
+fn inline_scripts(html: &str) -> Vec<&str> {
+    let mut scripts = Vec::new();
+    let mut rest = html;
+    while let Some(start) = rest.find("<script") {
+        let Some((tag, after)) = rest[start..].split_once('>') else {
+            break;
+        };
+        let Some((body, _)) = after.split_once("</script>") else {
+            break;
+        };
+        if !tag.contains(" src=") {
+            scripts.push(body);
+        }
+        rest = &after[body.len()..];
+    }
+    scripts
 }
 
 async fn start_handler(axum::extract::State(state): axum::extract::State<Arc<AppState>>) -> &'static str {
@@ -678,14 +724,14 @@ async fn require_loopback_host(request: axum::extract::Request, next: axum::midd
 }
 
 /// Never shown in another site's frame: there the user's clicks on what looks like that site could
-/// be on this page instead (clickjacking), starting a scan or revealing a path.
+/// be on this page instead (clickjacking), starting a scan or revealing a path. The page's own
+/// policy (`page_policy`) says so already.
 async fn deny_framing(mut response: Response) -> Response {
     let headers = response.headers_mut();
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static("frame-ancestors 'none'"),
-    );
+    headers
+        .entry(header::CONTENT_SECURITY_POLICY)
+        .or_insert(HeaderValue::from_static("frame-ancestors 'none'"));
     response
 }
 
@@ -1014,6 +1060,24 @@ mod tests {
             started,
         };
         (AppState::new(phase, ScanOptions::default(), session()), cancel)
+    }
+
+    /// The page's policy lets in its inline loader, by hash, and no other inline script.
+    #[test]
+    fn the_page_policy_allows_the_inline_loader_by_its_hash() {
+        let html = "<head><script type=\"module\">\nimport init from '/a.js';\n</script>\
+                    <link rel=stylesheet href=/main.css><script src=\"/b.js\"></script></head>";
+        assert_eq!(inline_scripts(html), ["\nimport init from '/a.js';\n"]);
+        let policy = page_policy(html);
+        assert_eq!(
+            policy,
+            "script-src 'self' 'wasm-unsafe-eval' 'sha256-nmdLyQ6u69OUSoW4i7ADiAWaKqSloTkmbl/K96XORko='; \
+             style-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; \
+             frame-ancestors 'none'"
+        );
+        // Hashed as the browser parses it, so a CRLF checkout's page gets the same policy.
+        assert_eq!(page_policy(&html.replace('\n', "\r\n")), policy);
+        assert_eq!(inline_scripts("<script>unterminated"), Vec::<&str>::new());
     }
 
     /// Only the session's cookie admits a request, and only the session's token starts it.

@@ -27,6 +27,7 @@ anyhow.workspace = true
 # No default features: the server takes no JSON, form or query extractors and logs no tracing spans.
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
 clap.workspace = true
+data-encoding = "2"
 getrandom = "0.3"
 mimalloc = "0.1"
 # On Windows, open the browser with ShellExecuteExW rather than by starting PowerShell.
@@ -35,6 +36,7 @@ parking_lot = "0.12"
 # `deterministic-timestamps`: nothing reads the bundle's file times, and without them the binary
 # doesn't change with every `trunk build`.
 rust-embed = { version = "8", features = ["mime-guess", "deterministic-timestamps"] }
+sha2 = "0.11"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "parking_lot"] }
 # gzip only: every browser offers it to plain-http localhost (WebKit offers nothing else), and on the

@@ -9,7 +9,8 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-js-sys = "0.3"
+# No `unsafe-eval` default: the page's Content-Security-Policy allows no eval, so nothing may use it.
+js-sys = { version = "0.3", default-features = false, features = ["std"] }
 rsdirstat-protocol.workspace = true
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"

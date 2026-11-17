@@ -280,10 +280,34 @@ pub async fn launch(browser_name: &str) -> (playwright_rs::Playwright, playwrigh
 /// profile: no cookies or storage shared with any other page).
 pub async fn new_page(browser: &playwright_rs::Browser, width: u32, height: u32) -> playwright_rs::Page {
     let page = browser.new_page().await.unwrap();
+    page.add_init_script(RECORD_CSP_VIOLATIONS).await.unwrap();
     page.set_viewport_size(playwright_rs::Viewport { width, height })
         .await
         .unwrap();
     page
+}
+
+/// Run on every page before its own scripts: keeps what the page's Content-Security-Policy blocks,
+/// for `assert_no_csp_violations`. Not what WebKit's Web Inspector, through which Playwright drives
+/// WebKit, blocks itself: it adds an inline `<style>` as a case fills a field or picks an option,
+/// and reports it synchronously, with its own `web-inspector://` script on the stack.
+const RECORD_CSP_VIOLATIONS: &str = "window.cspViolations = [];
+document.addEventListener('securitypolicyviolation', e => {
+    if (!new Error().stack.includes('web-inspector://'))
+        window.cspViolations.push(`${e.effectiveDirective} ${e.blockedURI}`);
+});";
+
+/// Fail if the page's Content-Security-Policy blocked anything: the page should need nothing it
+/// refuses.
+pub async fn assert_no_csp_violations(page: &playwright_rs::Page) {
+    let blocked = page
+        .evaluate_value("() => window.cspViolations?.join('; ') ?? 'no recorder on the page'")
+        .await
+        .unwrap();
+    assert!(
+        blocked.is_empty(),
+        "the page's Content-Security-Policy blocked: {blocked}"
+    );
 }
 
 /// Wait for the server's `ScanStart` to reach the page, which then shows the scan's running time in

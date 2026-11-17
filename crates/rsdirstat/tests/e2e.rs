@@ -13,11 +13,16 @@ use futures_util::{FutureExt, StreamExt};
 use playwright_rs::expect;
 use playwright_rs::protocol::{HoverOptions, Position, WaitForOptions};
 
-/// Run `f` on a new page in Chromium, traced under `chromium-<case>`; `f` navigates it.
+/// Run `f` on a new page in Chromium, traced under `chromium-<case>`; `f` navigates it. The page's
+/// Content-Security-Policy must have blocked nothing.
 async fn in_chromium(case: &str, f: impl AsyncFnOnce(&playwright_rs::Page)) {
     let (_pw, browser) = common::launch("chromium").await;
     let page = common::new_page(&browser, 1280, 720).await;
-    common::with_trace_unit(&page, &common::trace_label("chromium", case), f(&page)).await;
+    common::with_trace_unit(&page, &common::trace_label("chromium", case), async {
+        f(&page).await;
+        common::assert_no_csp_violations(&page).await;
+    })
+    .await;
     let _ = browser.close().await;
 }
 
@@ -406,7 +411,8 @@ async fn run_cases(browser_name: &str) {
     assert!(failed.is_empty(), "failed in {browser_name}: {}", failed.join(", "));
 }
 
-/// Run one case; whether it passed. Its panic message is printed as usual.
+/// Run one case; whether it passed, which includes the page's Content-Security-Policy having
+/// blocked nothing. Its panic message is printed as usual.
 async fn run_case(browser: &playwright_rs::Browser, browser_name: &str, case: &Case) -> bool {
     let fixture = case.fixture;
     // Creating the files and starting the server block, so off this thread, which runs every case.
@@ -423,6 +429,7 @@ async fn run_case(browser: &playwright_rs::Browser, browser_name: &str, case: &C
         page.goto(&server.url, None).await.unwrap();
         wait_for_scan_done(&page).await;
         (case.run)(&page).await;
+        common::assert_no_csp_violations(&page).await;
     }))
     .catch_unwind()
     .await
@@ -705,12 +712,23 @@ fn http_response(server: &TestServer, path: &str, host: Option<&str>, headers: &
 #[test]
 fn server_refuses_requests_for_another_host() {
     let server = TestServer::start_picker();
-    // Nor shown in another site's frame.
+    // Nor shown in another site's frame: not the page, under its policy (see `page_policy`), and
+    // not anything else.
     let page = http_response(&server, "/", None, &[]).to_ascii_lowercase();
     assert!(page.contains("x-frame-options: deny"), "{page}");
+    let policy = page
+        .lines()
+        .find_map(|line| line.strip_prefix("content-security-policy: "))
+        .unwrap_or_else(|| panic!("no content-security-policy: {page}"));
     assert!(
-        page.contains("content-security-policy: frame-ancestors 'none'"),
-        "{page}"
+        policy.starts_with("script-src 'self' 'wasm-unsafe-eval' 'sha256-"),
+        "{policy}"
+    );
+    assert!(policy.ends_with("frame-ancestors 'none'"), "{policy}");
+    let volumes = http_response(&server, "/volumes", None, &[]).to_ascii_lowercase();
+    assert!(
+        volumes.contains("content-security-policy: frame-ancestors 'none'\r\n"),
+        "{volumes}"
     );
     assert_eq!(http_status(&server, "/volumes", None, &[]), 200);
     assert_eq!(http_status(&server, "/volumes", Some("127.0.0.1:1"), &[]), 200);

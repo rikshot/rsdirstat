@@ -233,7 +233,10 @@ impl TreemapApp {
         let bar = self.append_div(&card, "volume-bar", "")?;
         let fill = self.append_div(&bar, "volume-bar-fill", "")?;
         let used_percent = percent(volume.used_bytes, volume.total_bytes);
-        fill.set_attribute("style", &format!("width: {used_percent:.1}%"))?;
+        // Through the CSSOM: the page's Content-Security-Policy refuses `style` attributes.
+        fill.unchecked_ref::<HtmlElement>()
+            .style()
+            .set_property("width", &format!("{used_percent:.1}%"))?;
         let sizes = format!(
             "{} used of {}",
             format_size(volume.used_bytes),
