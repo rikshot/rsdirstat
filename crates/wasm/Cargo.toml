@@ -8,7 +8,9 @@ publish = false
 [lib]
 crate-type = ["cdylib", "rlib"]
 
-[dependencies]
+# The crate's code is all behind `cfg(target_arch = "wasm32")`, but for the pure logic its unit tests
+# run natively, so only those tests need the protocol on the host.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
 # No `unsafe-eval` default: the page's Content-Security-Policy allows no eval, so nothing may use it.
 js-sys = { version = "0.3", default-features = false, features = ["std"] }
 rsdirstat-protocol.workspace = true
@@ -40,3 +42,6 @@ web-sys = { version = "0.3", features = [
     "WebSocket",
     "Window",
 ] }
+
+[dev-dependencies]
+rsdirstat-protocol.workspace = true
