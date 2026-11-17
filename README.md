@@ -178,7 +178,7 @@ The test suite runs with [cargo-nextest](https://nexte.st). The browser tests (`
 
 ```sh
 cargo install --locked cargo-nextest trunk
-cargo install --locked playwright-rs@0.20.1 --features cli   # the version in Cargo.lock
+cargo install --locked playwright-rs@0.21.0 --features cli   # the version in Cargo.lock
 playwright-rs install chromium firefox webkit   # add --with-deps on Linux
 
 cargo nextest run   # the browser tests build the frontend first if it's missing or stale
@@ -198,9 +198,6 @@ After an intentional change to what the treemap draws, re-record the committed b
 change, run the **Update visual baselines** workflow on that branch
 (`gh workflow run visual-baselines.yml --ref <branch>`), then run
 `scripts/download-visual-baselines.sh` to put its results in place for review and commit.
-
-On macOS 27, if the Firefox tests fail with `Could not find profile folder`, point
-`CFFIXED_USER_HOME` at an empty directory: `CFFIXED_USER_HOME=$(mktemp -d) cargo nextest run`.
 
 ## Project Structure
 
