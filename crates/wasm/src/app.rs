@@ -104,6 +104,9 @@ struct ViewState {
     /// Layouts received so far. Mirrored, with the last one fully drawn and whether the scan is
     /// done, into `data-*` attributes on the canvas, which the e2e tests wait on.
     layout_seq: u64,
+    /// Milliseconds spent handling the layouts that came in since the treemap was last drawn: once
+    /// it is, reported to the server with the time drawing them took (`ClientMessage::Drawn`).
+    undrawn_cost: Option<f64>,
 }
 
 /// What the tooltip shows of a rect: its name, size, share of the view and mtime.
@@ -265,6 +268,7 @@ impl TreemapApp {
                 last_mouse: None,
                 scan_done: false,
                 layout_seq: 0,
+                undrawn_cost: None,
             },
             session: SessionState {
                 scan_start_time: 0.0,

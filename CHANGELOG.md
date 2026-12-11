@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On Windows, the page no longer lags in Firefox while a scan runs. The scan's threads run below
   normal priority, so a browser drawing the treemap gets the CPU when it needs it; a whole-drive
   scan takes about as long as before.
+- While a scan runs, the server sends a tab no more layouts than the page has time to draw, by
+  how long the page reports the last ones took it.
 
 ### Security
 
