@@ -44,10 +44,13 @@ impl TreemapApp {
             &chrome.filter_name_input,
             &chrome.filter_min_input,
         ] {
+            // While typing, once the typing pauses; at once when the field is committed (Enter, or
+            // leaving it), which is a send the debounce would only have held back.
             listen(input, "input", |app, _: Event| app.schedule_filter_send())?;
+            listen(input, "change", |app, _: Event| app.send_filter_now())?;
         }
         listen(&chrome.filter_min_unit_select, "change", |app, _: Event| {
-            app.schedule_filter_send()
+            app.send_filter_now()
         })?;
         listen(&chrome.filter_clear_button, "click", |app, _: Event| app.clear_filter())?;
         listen(&chrome.rescan_button, "click", |app, _: Event| {

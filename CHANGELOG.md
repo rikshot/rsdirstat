@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--help` wraps its descriptions at the terminal's width.
 - On Windows, the browser is opened through the shell directly instead of by starting
   PowerShell.
+- Pressing Enter in a filter field, or leaving it, applies the filter at once instead of after
+  the 300 ms pause in typing; so does picking the size filter's unit.
 
 ### Fixed
 
