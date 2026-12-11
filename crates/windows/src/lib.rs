@@ -6,6 +6,9 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 
 use windows_sys::Win32::System::Diagnostics::Debug::{GetErrorMode, SEM_FAILCRITICALERRORS, SetErrorMode};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+};
 
 mod entry;
 mod mft;
@@ -20,6 +23,39 @@ pub mod volumes;
 /// startup: before the command line's path, the volume list or a scan touches a drive.
 pub fn fail_critical_errors() {
     unsafe { SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS) };
+}
+
+/// The calling thread runs below normal priority until this is dropped, and then as it did before:
+/// every thread of a scan does. A scan keeps a thread per CPU busy, and at normal priority Windows
+/// gives them their turns on the CPUs alongside every other program's threads, a browser's drawing
+/// the treemap among them. Firefox, whose page runs on normal-priority threads (Chromium raises its
+/// own), would get them so late that the page lags for the whole scan. Below normal, a scan still
+/// takes every CPU that nothing else wants, which is most of the time nearly all of them.
+struct ScanPriority {
+    before: i32,
+    /// Made and dropped on the same thread, whose priority it sets.
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+impl ScanPriority {
+    fn enter() -> Self {
+        let thread = unsafe { GetCurrentThread() };
+        let before = unsafe { GetThreadPriority(thread) };
+        unsafe { SetThreadPriority(thread, THREAD_PRIORITY_BELOW_NORMAL) };
+        Self {
+            before,
+            _thread: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for ScanPriority {
+    fn drop(&mut self) {
+        // `THREAD_PRIORITY_ERROR_RETURN`: what it was couldn't be read.
+        if self.before != i32::MAX {
+            unsafe { SetThreadPriority(GetCurrentThread(), self.before) };
+        }
+    }
 }
 
 /// `s` as a NUL-terminated UTF-16 string, for the Windows API.

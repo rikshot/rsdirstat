@@ -16,6 +16,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On Windows, the browser is opened through the shell directly instead of by starting
   PowerShell.
 
+### Fixed
+
+- On Windows, the page no longer lags in Firefox while a scan runs. The scan's threads run below
+  normal priority, so a browser drawing the treemap gets the CPU when it needs it; a whole-drive
+  scan takes about as long as before.
+
 ### Security
 
 - The page is served with a Content-Security-Policy that lets it run only its own scripts and

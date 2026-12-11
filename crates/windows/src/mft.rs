@@ -23,6 +23,7 @@ use windows_sys::Win32::System::Ioctl::{
     FSCTL_GET_NTFS_VOLUME_DATA, FSCTL_GET_RETRIEVAL_POINTERS, NTFS_VOLUME_DATA_BUFFER,
 };
 
+use crate::ScanPriority;
 use crate::entry::reparse_tag_by_id;
 use crate::ntfs::{Mft, Record, is_torn, parse_record, u32_at, u64_at};
 
@@ -116,6 +117,7 @@ impl Volume {
                 let records_tx = records_tx.clone();
                 let (volume, reads, next, torn) = (&volume, &reads, &next, &torn);
                 scope.spawn(move || {
+                    let _priority = ScanPriority::enter();
                     if let Err(e) = read_records(volume, reads, next, record_size, cancel, torn, &records_tx) {
                         let _ = records_tx.send(Err(e));
                     }

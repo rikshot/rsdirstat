@@ -1,3 +1,4 @@
+use std::cell::OnceCell;
 use std::ffi::c_void;
 use std::hash::Hasher;
 use std::num::NonZeroUsize;
@@ -8,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use crate::entry::{Entry, EntryKind, filetime_to_unix, may_be_ea_size, reparse_tag_by_id};
-use crate::{from_wide, mft, ntfs, wide};
+use crate::{ScanPriority, from_wide, mft, ntfs, wide};
 use anyhow::{Context, Result};
 use rsdirstat_core::scan::{
     DirJob, DirSink, Mft, ScanEvent, ScanOptions, Started, cpu_count, node_id, plain_path, run_scan,
@@ -112,6 +113,7 @@ pub fn scan(
     tx: std::sync::mpsc::Sender<ScanEvent>,
     cancel: Arc<AtomicBool>,
 ) -> Result<()> {
+    let _priority = ScanPriority::enter();
     let (path, handle, volume_serial, file_id) = open_root(root)?;
     let root = WinDir {
         unique_file_ids: has_unique_file_ids(&handle),
@@ -143,9 +145,18 @@ pub fn scan(
         }
     }
     run_scan(scan, root, id, cancel, threads, move |dir, buffer, sink| {
+        WORKER_PRIORITY.with(|priority| {
+            priority.get_or_init(ScanPriority::enter);
+        });
         read_dir(dir, buffer, sink, volume_serial, options.cross_filesystems)
     });
     Ok(())
+}
+
+thread_local! {
+    /// A walk's worker thread's priority, lowered with the first folder it reads: the workers are
+    /// the core's, and end with the walk.
+    static WORKER_PRIORITY: OnceCell<ScanPriority> = const { OnceCell::new() };
 }
 
 /// An open directory, with what its files are told apart by.
