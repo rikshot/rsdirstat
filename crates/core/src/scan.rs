@@ -290,6 +290,13 @@ pub enum Mft {
 /// 64 KiB than with 1 MiB on one thread, 6% on 16.
 const READ_BUFFER_SIZE: usize = 64 * 1024;
 
+/// A worker's buffer for directory reads, aligned to 8 bytes, which a `Vec<u8>` doesn't promise.
+/// The records the platforms' listing calls write into it hold 4- and 8-byte integers, and
+/// Windows' `NtQueryDirectoryFile` (under `GetFileInformationByHandleEx`) asks for a buffer aligned
+/// for them; std's own directory reads use 8.
+#[repr(C, align(8))]
+struct ReadBuffer([u8; READ_BUFFER_SIZE]);
+
 /// How long the scan may go without any progress before it is treated as stuck. Every read from the
 /// OS and every few entries count as progress, so only a syscall blocked this long on every busy
 /// worker (a dead network mount, typically) trips it, not a merely slow or huge directory. Long
@@ -382,7 +389,8 @@ pub enum ScanOutcome {
 /// how the scan ended.
 ///
 /// `read_dir` reads one directory: it reports every entry to the [`DirSink`] and calls
-/// [`DirSink::checkpoint`] after each read from the OS, stopping when it returns false. What it
+/// [`DirSink::checkpoint`] after each read from the OS, stopping when it returns false. It reads
+/// into the buffer it is given, the worker's own: 64 KiB, its start aligned to 8 bytes. What it
 /// can't open, look at or list it reports there too, which decides what is left out quietly and
 /// what makes the scan [`ScanOutcome::Incomplete`].
 ///
@@ -516,7 +524,8 @@ fn run_worker<H, F>(shared: &Shared<H>, read_dir: &F, active: &Mutex<String>)
 where
     F: Fn(&DirJob<H>, &mut [u8], &mut DirSink<'_, H>),
 {
-    let mut buffer = vec![0u8; READ_BUFFER_SIZE];
+    let mut buffer = Box::new(ReadBuffer([0; READ_BUFFER_SIZE]));
+    let buffer = &mut buffer.0;
     while let Some(job) = shared.queue.take() {
         active.lock().unwrap().clone_from(&job.path);
         let mut sink = DirSink {
@@ -534,7 +543,7 @@ where
         // for good, and the scan would end as stalled, naming it as stuck, with one thread fewer
         // in the meantime. What was found before it still counts, its subdirectories included,
         // which no other route to them would read now that they are marked as visited.
-        if let Err(panic) = panic::catch_unwind(AssertUnwindSafe(|| read_dir(&job, &mut buffer, &mut sink))) {
+        if let Err(panic) = panic::catch_unwind(AssertUnwindSafe(|| read_dir(&job, buffer, &mut sink))) {
             sink.panicked(&*panic);
         }
         let DirSink {
@@ -1246,6 +1255,32 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, ScanEvent::Dir { files, .. } if files.len() == 1)),
             "what was read is still sent"
+        );
+    }
+
+    /// The buffer a `read_dir` reads into is aligned for the records a listing call writes there.
+    #[test]
+    fn the_read_buffer_is_8_aligned() {
+        let buffers = Arc::new(Mutex::new(Vec::new()));
+        let (tx, _rx) = mpsc::channel();
+        run_scan(Started::new("/root".into(), tx), 1, 1, Arc::default(), 2, {
+            let buffers = Arc::clone(&buffers);
+            move |job: &DirJob<u64>, buffer: &mut [u8], sink: &mut DirSink<'_, u64>| {
+                buffers
+                    .lock()
+                    .unwrap()
+                    .push((buffer.as_ptr().align_offset(8), buffer.len()));
+                if job.handle < 20 {
+                    sink.dir(job.handle + 1, "d", job.handle + 1);
+                }
+            }
+        })
+        .unwrap();
+        let buffers = buffers.lock().unwrap();
+        assert_eq!(buffers.len(), 20);
+        assert!(
+            buffers.iter().all(|&buffer| buffer == (0, READ_BUFFER_SIZE)),
+            "{buffers:?}"
         );
     }
 
