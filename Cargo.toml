@@ -8,6 +8,10 @@ rust-version = "1.89"
 license = "MIT"
 description = "Fast, cross-platform disk usage analyzer with a treemap GUI"
 repository = "https://github.com/rikshot/rsdirstat"
+# dist takes the Homebrew formula's `homepage` from here, and has no other source for it. It
+# can't be the repository's URL again: cargo's `redundant_homepage` lint warns on that, and CI
+# denies warnings. The README is the project's home page anyway.
+homepage = "https://github.com/rikshot/rsdirstat#readme"
 readme = "README.md"
 keywords = ["disk-usage", "treemap", "filesystem", "du", "ncdu"]
 categories = ["filesystem", "command-line-utilities", "visualization"]

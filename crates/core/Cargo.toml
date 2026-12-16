@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 description = "Core library for rsdirstat: treemap layout, directory tree, and the scan driver"
 categories = ["filesystem", "visualization"]
 

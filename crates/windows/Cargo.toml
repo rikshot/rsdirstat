@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 description = "Windows filesystem scanner for rsdirstat (GetFileInformationByHandleEx, or the NTFS MFT)"
 categories = ["filesystem", "os::windows-apis"]
 

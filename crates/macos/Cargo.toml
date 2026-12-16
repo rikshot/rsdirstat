@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 description = "macOS filesystem scanner for rsdirstat (getattrlistbulk)"
 categories = ["filesystem", "os::macos-apis"]
 

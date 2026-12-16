@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 description = "Wire protocol shared between the rsdirstat server and its WASM frontend"
 categories = ["encoding"]
 
