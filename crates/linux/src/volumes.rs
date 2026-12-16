@@ -169,9 +169,11 @@ fn usage(path: &str) -> Option<(u64, u64)> {
     if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
         return None;
     }
+    // Saturating: a FUSE filesystem can report any counts, and an overflow would panic the probe's
+    // thread (in a debug build) before it takes its mount out of `PROBING`, leaving it out for good.
     let block_size = u64::from(stat.f_frsize);
-    let total = u64::from(stat.f_blocks) * block_size;
-    let free = u64::from(stat.f_bfree) * block_size;
+    let total = u64::from(stat.f_blocks).saturating_mul(block_size);
+    let free = u64::from(stat.f_bfree).saturating_mul(block_size);
     Some((total, free))
 }
 
