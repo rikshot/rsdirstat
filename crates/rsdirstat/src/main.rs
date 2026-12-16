@@ -65,12 +65,12 @@ struct ViewConfig {
     filtered: FilteredSizes,
     /// What the last layout sent showed.
     shown: Option<Shown>,
-    /// How long the last layout held the tree's read lock, which the scan waits on.
-    held: Duration,
-    /// What the page last reported its layouts took it (`ClientMessage::Drawn`).
-    drawn: Duration,
-    /// The shorter of the page's last two reports (see `SCAN_PAGE_COST_FACTOR`).
-    page_cost: Duration,
+    /// How long its layouts held the tree's read lock, which the scan waits on (see
+    /// `SCAN_LAYOUT_COST_FACTOR`).
+    layout_cost: ShorterOfLastTwo,
+    /// What the page reports its layouts took it (`ClientMessage::Drawn`, see
+    /// `SCAN_PAGE_COST_FACTOR`).
+    page_cost: ShorterOfLastTwo,
 }
 
 impl Default for ViewConfig {
@@ -84,10 +84,23 @@ impl Default for ViewConfig {
             filter: FilterConfig::default(),
             filtered: FilteredSizes::default(),
             shown: None,
-            held: Duration::ZERO,
-            drawn: Duration::ZERO,
-            page_cost: Duration::ZERO,
+            layout_cost: ShorterOfLastTwo::default(),
+            page_cost: ShorterOfLastTwo::default(),
         }
+    }
+}
+
+/// Of the last two times something took, the shorter, so one slowed by a hiccup doesn't count.
+#[derive(Default)]
+struct ShorterOfLastTwo {
+    last: Duration,
+    shorter: Duration,
+}
+
+impl ShorterOfLastTwo {
+    fn record(&mut self, took: Duration) {
+        self.shorter = took.min(self.last);
+        self.last = took;
     }
 }
 
@@ -476,7 +489,7 @@ fn update_tab(state: &AppState, view: &mut ViewConfig) -> (Option<Bytes>, Option
     let dir_count = tree.nodes.len() as u32;
     let partial = scan_done && !tree.complete;
     drop(tree);
-    view.held = locked.elapsed();
+    view.layout_cost.record(locked.elapsed());
 
     let payload = wire::LayoutPayload {
         root_size: layout.size,
@@ -935,16 +948,14 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
     // Whether the tree or the view changed since the last layout sent.
     let mut stale = false;
     let mut last_layout = tokio::time::Instant::now();
-    // What the tab's layouts cost the scan (see `SCAN_LAYOUT_COST_FACTOR`).
-    let mut layout_cost = Duration::ZERO;
     loop {
         // While a scan streams in, layouts are rate-limited; otherwise one goes out at once.
         let scanning = matches!(*state.scan.phase.lock(), ScanPhase::Running { .. });
         let layout_due = if scanning {
             last_layout
                 + SCAN_LAYOUT_INTERVAL
-                    .max(layout_cost * SCAN_LAYOUT_COST_FACTOR)
-                    .max(view.page_cost * SCAN_PAGE_COST_FACTOR)
+                    .max(view.layout_cost.shorter * SCAN_LAYOUT_COST_FACTOR)
+                    .max(view.page_cost.shorter * SCAN_PAGE_COST_FACTOR)
         } else {
             tokio::time::Instant::now()
         };
@@ -983,15 +994,9 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
                 last_layout = if now < layout_due + TIMER_SLACK { layout_due } else { now };
                 // Before laying out, so a change made meanwhile makes the tab stale again.
                 tree_changes.mark_unchanged();
-                let held_before = view.held;
                 // Off the async workers: laying out a big filtered view under the tree's lock can
                 // take tens of milliseconds, which would hold up the other tabs and requests.
                 let (scan_start, layout) = tokio::task::block_in_place(|| update_tab(&state, &mut view));
-                // Only a layout sets `held`: a call with nothing to lay out, which held the lock
-                // for next to nothing, leaves the cost as it was.
-                if layout.is_some() {
-                    layout_cost = view.held.min(held_before);
-                }
                 for message in [scan_start, layout].into_iter().flatten() {
                     if socket.send(Message::Binary(message)).await.is_err() {
                         return;
@@ -1073,9 +1078,8 @@ fn handle_client_message(state: &Arc<AppState>, view: &mut ViewConfig, data: &[u
             false
         }
         ClientMessage::Drawn { ms } => {
-            let drawn = Duration::from_millis(ms.into()).min(MAX_PAGE_COST);
-            view.page_cost = drawn.min(view.drawn);
-            view.drawn = drawn;
+            view.page_cost
+                .record(Duration::from_millis(ms.into()).min(MAX_PAGE_COST));
             false
         }
     }
