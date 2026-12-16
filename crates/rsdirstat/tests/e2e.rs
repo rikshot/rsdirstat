@@ -663,7 +663,7 @@ async fn e2e_wait_mode_start_button_starts_scan() {
     let server = TestServer::start_waiting(dir.path());
     in_chromium("wait_mode_start_button_starts_scan", async |page| {
         page.goto(&server.url, None).await.unwrap();
-        let start = page.locator("#status button");
+        let start = page.locator("#start");
         start
             .wait_for(visible())
             .await

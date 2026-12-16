@@ -17,7 +17,8 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{
     BinaryType, CanvasRenderingContext2d, Document, Element, Event, EventTarget, HtmlButtonElement, HtmlCanvasElement,
-    HtmlElement, HtmlInputElement, HtmlSelectElement, MessageEvent, MouseEvent, Response, WebSocket, Window,
+    HtmlElement, HtmlInputElement, HtmlSelectElement, MessageEvent, MouseEvent, RequestInit, Response, WebSocket,
+    Window,
 };
 
 use self::dom::{app_callback, by_id, canvas_context, query};
@@ -56,6 +57,8 @@ struct ChromeElements {
     picker_element: HtmlElement,
     change_button: HtmlButtonElement,
     rescan_button: HtmlButtonElement,
+    /// For a server started with `--wait`: starts the scan it holds.
+    start_button: HtmlButtonElement,
     depth_select: HtmlSelectElement,
     color_mode_select: HtmlSelectElement,
     filter_ext_input: HtmlInputElement,
@@ -213,6 +216,7 @@ impl TreemapApp {
             treemap_view: by_id(&document, "treemap-view")?,
             change_button: by_id(&document, "change")?,
             rescan_button: by_id(&document, "rescan")?,
+            start_button: by_id(&document, "start")?,
             depth_select: by_id(&document, "depth")?,
             color_mode_select: by_id(&document, "color-mode")?,
             filter_ext_input: by_id(&document, "filter-ext")?,

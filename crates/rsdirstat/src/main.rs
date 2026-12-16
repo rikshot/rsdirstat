@@ -313,7 +313,7 @@ async fn run_server(args: Args) -> Result<()> {
 
     let app = Router::new()
         .route("/ws", get(ws_handler))
-        .route("/start", get(start_handler))
+        .route("/start", get(start_handler).post(start_handler))
         .route("/volumes", get(volumes_handler))
         // The API only, not the page the fallback serves, which is opened from wherever the user
         // opens it.

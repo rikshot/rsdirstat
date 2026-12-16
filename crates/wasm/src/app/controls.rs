@@ -53,6 +53,7 @@ impl TreemapApp {
         listen(&chrome.rescan_button, "click", |app, _: Event| {
             app.send_message(ClientMessage::Rescan)
         })?;
+        listen(&chrome.start_button, "click", |app, _: Event| app.handle_manual_start())?;
         listen(&chrome.picker_refresh_button, "click", |app, _: Event| {
             app.load_volumes()
         })?;
