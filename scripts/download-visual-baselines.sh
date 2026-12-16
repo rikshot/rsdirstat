@@ -12,6 +12,12 @@ cd "$(git rev-parse --show-toplevel)"
 run=${1:-}
 if [[ -z $run ]]; then
     branch=$(git branch --show-current)
+    # Detached, there's no branch, and `gh run list --branch ""` would pick the latest run of any.
+    if [[ -z $branch ]]; then
+        echo "HEAD is detached, so there's no branch to find a run on:" \
+            "check out a branch, or give the run's id" >&2
+        exit 1
+    fi
     run=$(gh run list --workflow visual-baselines.yml --branch "$branch" --status success --limit 1 \
         --json databaseId --jq '.[0].databaseId // empty')
     if [[ -z $run ]]; then
