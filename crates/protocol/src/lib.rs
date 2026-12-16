@@ -294,6 +294,11 @@ const MAX_DECOMPRESSED: usize = 256 * 1024 * 1024;
 /// The most a client's message may unpack to. Real ones are a few KB at most (a long filter or
 /// path); the server's limit would let a ~250 KB frame make it fill 256 MiB for every message.
 const MAX_CLIENT_DECOMPRESSED: usize = 1024 * 1024;
+/// The most a client's message may take on the wire: what `ClientMessage::decode` takes at most,
+/// `MAX_CLIENT_DECOMPRESSED` and the flag byte. `pack` deflates a message only when that makes it
+/// smaller, so none it makes is longer. The server refuses a bigger WebSocket message or frame
+/// before reading it all, rather than buffer tens of MB only to have `decode` refuse them.
+pub const MAX_CLIENT_MESSAGE: usize = MAX_CLIENT_DECOMPRESSED + 1;
 /// The shortest payload `pack` tries to deflate. Below it deflate can't save anything worth having,
 /// and most of what's sent that small (a phase change, a viewport, a depth) can't be shrunk at all;
 /// trying would still set up a compressor, which allocates hundreds of KB, for every message.
@@ -661,6 +666,28 @@ mod tests {
         let packed = pack(noise.clone());
         assert_eq!(packed.last(), Some(&RAW));
         assert_eq!(packed[..noise.len()], noise[..]);
+    }
+
+    /// The server's WebSocket limit (`MAX_CLIENT_MESSAGE`) never refuses a message the codec would
+    /// take: the largest takes exactly that, sent raw as another client than the page might.
+    #[test]
+    fn the_largest_client_message_fits_the_wire_limit() {
+        let filter = |length| ClientMessage::Filter {
+            extensions: Vec::new(),
+            min_size: 0,
+            name_pattern: "a".repeat(length),
+        };
+        let raw = |message: &ClientMessage| {
+            let mut raw = postcard::to_allocvec(message).unwrap();
+            raw.push(RAW);
+            raw
+        };
+        let overhead = postcard::to_allocvec(&filter(0x10000)).unwrap().len() - 0x10000;
+        let largest = filter(MAX_CLIENT_DECOMPRESSED - overhead);
+        assert_eq!(raw(&largest).len(), MAX_CLIENT_MESSAGE);
+        assert_eq!(ClientMessage::decode(&raw(&largest)), Some(largest));
+        let over = filter(MAX_CLIENT_DECOMPRESSED - overhead + 1);
+        assert_eq!(ClientMessage::decode(&raw(&over)), None, "a byte over");
     }
 
     #[test]
