@@ -397,6 +397,73 @@ mod tests {
         assert_eq!(listed(&batch, batch.len()), [("src".to_string(), DT_DIR)]);
     }
 
+    /// A folder of its own for a test, under the system's temporary folder, removed when dropped.
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("rsdirstat-linux-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir(&path).expect("create a temporary folder");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The folders below the root and the files a scan of `root` finds, each sorted, once it has
+    /// read everything.
+    fn scan_tree(root: &Path) -> (Vec<String>, Vec<(String, u64)>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        scan(root, ScanOptions::default(), tx, Arc::default()).expect("scan");
+        let (mut dirs, mut files, mut outcome) = (Vec::new(), Vec::new(), None);
+        for event in rx {
+            match event {
+                ScanEvent::Dir {
+                    parent,
+                    name,
+                    files: found,
+                    ..
+                } => {
+                    // The root's parent is 0.
+                    if parent != 0 {
+                        dirs.push(name);
+                    }
+                    files.extend(found.into_iter().map(|file| (file.name, file.size)));
+                }
+                ScanEvent::ScanDone { outcome: done } => outcome = Some(done),
+                ScanEvent::ScanStart { .. } => {}
+            }
+        }
+        assert_eq!(outcome, Some(rsdirstat_core::scan::ScanOutcome::Complete));
+        dirs.sort();
+        files.sort();
+        (dirs, files)
+    }
+
+    /// Symlinks aren't followed or counted, as the README says: one to a file is no file of the
+    /// scan's, and one to a folder, outside the tree or above it, isn't read.
+    #[test]
+    fn symlinks_are_neither_followed_nor_counted() {
+        let outside = TempDir::new("symlinks-outside");
+        std::fs::write(outside.0.join("big.bin"), [0u8; 5000]).unwrap();
+        let root = TempDir::new("symlinks");
+        std::fs::write(root.0.join("file.bin"), [0u8; 100]).unwrap();
+        std::fs::create_dir(root.0.join("dir")).unwrap();
+        std::fs::write(root.0.join("dir/inner.bin"), [0u8; 10]).unwrap();
+        std::os::unix::fs::symlink("file.bin", root.0.join("to-file")).unwrap();
+        std::os::unix::fs::symlink(&outside.0, root.0.join("to-outside")).unwrap();
+        std::os::unix::fs::symlink("..", root.0.join("dir/to-parent")).unwrap();
+
+        let (dirs, files) = scan_tree(&root.0);
+        assert_eq!(dirs, ["dir"]);
+        assert_eq!(files, [("file.bin".into(), 100), ("inner.bin".into(), 10)]);
+    }
+
     /// /proc is a pseudo filesystem; the root's isn't.
     #[test]
     fn pseudo_filesystems_are_known_by_their_mounts() {
