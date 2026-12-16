@@ -21,3 +21,13 @@ precise-builds = true
 # Run `trunk build --release` before each binary build so rust-embed can embed the
 # compiled frontend bundle into the `rsdirstat` binary (see .github/build-setup.yml).
 github-build-setup = "../build-setup.yml"
+
+# Pin the actions release.yml uses to full commit SHAs, as the other workflows do: a tag
+# can be moved, and these jobs hold `contents: write` and the Homebrew tap token. dist
+# writes no version comment next to a SHA, so the release each one is from is noted here.
+# Dependabot can't bump these (dist regenerates release.yml), so update them by hand:
+# `gh api repos/OWNER/REPO/commits/TAG -q .sha`, then `dist generate`.
+[dist.github-action-commits]
+"actions/checkout" = "3d3c42e5aac5ba805825da76410c181273ba90b1"           # v7.0.1
+"actions/upload-artifact" = "cf430e030ddbb5b0abf93d22962f4752f3646cd9"    # v7.0.2
+"actions/download-artifact" = "9000827ccba6bdab643e8b6fd33ac0654aef8333"  # v8.0.2
