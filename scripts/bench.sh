@@ -13,7 +13,9 @@
 #   --label NAME    results directory (default: the commit, with -dirty if there are changes)
 set -euo pipefail
 
-cd "$(git rev-parse --show-toplevel)"
+# Where the DIRs are relative to: the script works from the root of the repository it is in.
+here=$PWD
+cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 
 cpus=$(getconf _NPROCESSORS_ONLN)
 threads=
@@ -34,6 +36,23 @@ if [[ $# -eq 0 ]]; then
     echo "usage: scripts/bench.sh [--threads LIST] [--cold] [--runs N] [--label NAME] DIR..." >&2
     exit 1
 fi
+if ! command -v hyperfine >/dev/null; then
+    echo "bench.sh runs hyperfine, which isn't installed: https://github.com/sharkdp/hyperfine" >&2
+    exit 1
+fi
+# Each DIR, made absolute against where the script was run from rather than the repository's root,
+# and its results named as it was given.
+dirs=()
+names=()
+for dir in "$@"; do
+    names+=("$(printf '%s' "$dir" | tr -c 'A-Za-z0-9._-' _)")
+    [[ $dir == /* ]] || dir=$here/$dir
+    if [[ ! -d $dir ]]; then
+        echo "not a directory: $dir" >&2
+        exit 1
+    fi
+    dirs+=("$dir")
+done
 if [[ -z $threads ]]; then
     threads=1
     for ((n = 2; n < cpus; n *= 2)); do threads+=",$n"; done
@@ -56,8 +75,16 @@ fi
 
 out=target/bench/$label
 mkdir -p "$out"
-cargo build --release --bin rsdirstat-cli
-cp target/release/rsdirstat-cli "$out/"
+# The binary cargo built, wherever CARGO_TARGET_DIR or a configured target put it: the `executable`
+# of the one artifact that has one, from cargo's JSON messages (no spaces in them, and a path's `"`
+# or `\` would be escaped, which no build directory has). Diagnostics still go to the terminal.
+built=$(cargo build --release --bin rsdirstat-cli --message-format=json-render-diagnostics |
+    sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -n 1)
+if [[ ! -x $built ]]; then
+    echo "can't find the rsdirstat-cli cargo built" >&2
+    exit 1
+fi
+cp "$built" "$out/rsdirstat-cli"
 {
     echo "commit: $(git describe --always --dirty --exclude '*')"
     echo "date: $(date -u +%FT%TZ)"
@@ -69,14 +96,13 @@ cp target/release/rsdirstat-cli "$out/"
 # Without a shell (-N), hyperfine splits commands into words itself, like a POSIX shell would.
 # With sed rather than ${1//...}, whose quote handling differs in macOS's bash 3.2.
 quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
-for dir in "$@"; do
-    name=$(printf '%s' "$dir" | tr -c 'A-Za-z0-9._-' _)
+for i in "${!dirs[@]}"; do
     # `${runs[@]+...}`: bash before 4.4 calls an empty array unbound under `set -u`.
     hyperfine -N "${warm[@]}" ${runs[@]+"${runs[@]}"} \
         --parameter-list threads "$threads" \
         --command-name "{threads} threads" \
-        --export-json "$out/$name.json" \
-        "$(quote "$out/rsdirstat-cli") --top 1 --threads {threads} $(quote "$dir")"
+        --export-json "$out/${names[i]}.json" \
+        "$(quote "$out/rsdirstat-cli") --top 1 --threads {threads} $(quote "${dirs[i]}")"
 done
 
 echo "Results in $out/"
