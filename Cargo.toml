@@ -24,6 +24,11 @@ clap = { version = "4", features = ["derive", "wrap_help"] }
 dashmap = { version = "6", features = ["inline"] }
 libc = "0.2.190"
 
+# Every crate opts in with `[lints] workspace = true`.
+[workspace.lints.clippy]
+# Each `unsafe` block says, in a `// SAFETY:` comment, why what it does is sound.
+undocumented_unsafe_blocks = "warn"
+
 [profile.release]
 opt-level = 3
 lto = true

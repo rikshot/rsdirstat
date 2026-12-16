@@ -19,6 +19,9 @@ include = ["src/**/*", "dist/**/*", "LICENSE"]
 # Two binaries, auto-discovered: `src/main.rs` -> `rsdirstat` (the GUI server, default),
 # `src/bin/rsdirstat-cli.rs` -> `rsdirstat-cli` (the top-N reporter).
 
+[lints]
+workspace = true
+
 [dependencies]
 rsdirstat-core.workspace = true
 rsdirstat-protocol.workspace = true

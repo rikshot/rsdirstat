@@ -8,6 +8,9 @@ repository.workspace = true
 description = "macOS filesystem scanner for rsdirstat (getattrlistbulk)"
 categories = ["filesystem", "os::macos-apis"]
 
+[lints]
+workspace = true
+
 # docs.rs builds on Linux by default; this crate only compiles for macOS, so point
 # its docs build at a macOS target (rustdoc type-checks without linking).
 [package.metadata.docs.rs]
