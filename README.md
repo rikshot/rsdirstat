@@ -91,10 +91,10 @@ is closed (reloading the page is fine).
 The server only listens on `127.0.0.1`, and only answers the page it opened: the address carries
 a random token, made anew each run, which the browser trades for a cookie before it goes on to the
 page (so the token doesn't stay in the address bar), and requests from other websites open in your
-browser, or from pages other servers on your machine serve, are refused. So neither other machines, nor other users on yours,
-nor other websites can read the file listing or start a scan. Nothing leaves your machine. (The
-address says `127.0.0.1`, not `localhost`: for that name a browser tries IPv6's `[::1]` first,
-where rsdirstat doesn't listen and another user could.)
+browser, or from pages that other servers on your machine serve, are refused. So neither other
+machines, nor other users on yours, nor other websites can read the file listing or start a scan.
+Nothing leaves your machine. (The address says `127.0.0.1`, not `localhost`: for that name a
+browser tries IPv6's `[::1]` first, where rsdirstat doesn't listen and another user could.)
 
 ### The treemap
 
