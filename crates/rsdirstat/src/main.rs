@@ -13,7 +13,7 @@ use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use clap::Parser;
 use parking_lot::{Mutex, RwLock};
 use rust_embed::RustEmbed;
@@ -342,7 +342,7 @@ async fn run_server(args: Args) -> Result<()> {
 
     let app = Router::new()
         .route("/ws", get(ws_handler))
-        .route("/start", get(start_handler).post(start_handler))
+        .route("/start", post(start_handler))
         .route("/volumes", get(volumes_handler))
         // The API only, not the page the fallback serves, which is opened from wherever the user
         // opens it.
@@ -744,6 +744,8 @@ fn inline_scripts(html: &str) -> Vec<&str> {
     scripts
 }
 
+/// Start the scan the server waits for (`--wait`), at the page's Start button. Only by a POST: a GET
+/// is what a link, an image or a prefetch asks for, which nothing should start a scan by.
 async fn start_handler(axum::extract::State(state): axum::extract::State<Arc<AppState>>) -> &'static str {
     start_scan(&state, None, |phase| matches!(phase, ScanPhase::AwaitingStart { .. }));
     "ok"
@@ -868,7 +870,7 @@ async fn require_own_page(
 /// Whether a request to an API endpoint (`/ws`, `/start`, `/volumes`) comes from this app's own
 /// page, a URL the user typed, or a non-browser client. Browsers label every request with
 /// `Sec-Fetch-Site`, so a page on another site can't reach these even where CORS wouldn't stop it
-/// (an `<img src=…/start>` carries no `Origin`); an `Origin`, when sent, must be this server's.
+/// (an `<img src=…/volumes>` carries no `Origin`); an `Origin`, when sent, must be this server's.
 fn api_request_allowed(headers: &HeaderMap, session: &Session) -> bool {
     let origin_ok = headers
         .get(header::ORIGIN)

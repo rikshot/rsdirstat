@@ -700,20 +700,31 @@ fn connect(server: &TestServer) -> TcpStream {
     TcpStream::connect(("127.0.0.1", server.port())).unwrap()
 }
 
+/// Ask for the WebSocket a tab holds, with the session's cookie and `headers` (an `Origin`, say)
+/// besides the handshake's own. The connection, and the status line of the answer: `HTTP/1.1 101 …`
+/// if the server took it.
+fn upgrade(server: &TestServer, headers: &[(&str, &str)]) -> (TcpStream, String) {
+    let mut stream = connect(server);
+    let mut request = format!(
+        "GET /ws HTTP/1.1\r\nHost: {}\r\nCookie: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n",
+        server.authority(),
+        server.cookie(),
+    );
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut status = String::new();
+    BufReader::new(&stream).read_line(&mut status).unwrap();
+    (stream, status)
+}
+
 /// Open the WebSocket a tab holds while it is open. Dropping the stream closes it, as closing the
 /// tab does.
 fn open_tab(server: &TestServer) -> TcpStream {
-    let mut stream = connect(server);
-    write!(
-        stream,
-        "GET /ws HTTP/1.1\r\nHost: {}\r\nCookie: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
-         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
-        server.authority(),
-        server.cookie(),
-    )
-    .unwrap();
-    let mut status = String::new();
-    BufReader::new(&stream).read_line(&mut status).unwrap();
+    let (stream, status) = upgrade(server, &[]);
     assert!(status.starts_with("HTTP/1.1 101"), "WebSocket refused: {status}");
     stream
 }
@@ -767,10 +778,12 @@ fn server_exits_after_its_last_tab_closes() {
     );
 }
 
-/// Send a raw GET with the given extra headers and return the status code. `host` overrides the
-/// `Host` header. It carries the session's cookie, unless `headers` give a `Cookie` of their own.
-fn http_status(server: &TestServer, path: &str, host: Option<&str>, headers: &[(&str, &str)]) -> u16 {
-    http_response(server, path, host, headers)
+/// Send a raw request for `target` with the given extra headers and return the status code. The
+/// target is a path, which is asked for by GET, or a method and a path (`POST /start`). `host`
+/// overrides the `Host` header. It carries the session's cookie, unless `headers` give a `Cookie` of
+/// their own.
+fn http_status(server: &TestServer, target: &str, host: Option<&str>, headers: &[(&str, &str)]) -> u16 {
+    http_response(server, target, host, headers)
         .split(' ')
         .nth(1)
         .unwrap_or("0")
@@ -778,14 +791,18 @@ fn http_status(server: &TestServer, path: &str, host: Option<&str>, headers: &[(
         .unwrap()
 }
 
-/// The response to a GET of `path`, as text (lossy, as a body needn't be), with the session's cookie
-/// as `http_status` sends it.
-fn http_response(server: &TestServer, path: &str, host: Option<&str>, headers: &[(&str, &str)]) -> String {
+/// The response to a request for `target`, as text (lossy, as a body needn't be), made as
+/// `http_status` makes it.
+fn http_response(server: &TestServer, target: &str, host: Option<&str>, headers: &[(&str, &str)]) -> String {
     let mut stream = connect(server);
+    let (method, path) = target.split_once(' ').unwrap_or(("GET", target));
     let mut request = format!(
-        "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
         host.unwrap_or(server.authority())
     );
+    if method != "GET" {
+        request.push_str("Content-Length: 0\r\n");
+    }
     if !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("cookie")) {
         request.push_str(&format!("Cookie: {}\r\n", server.cookie()));
     }
@@ -852,7 +869,7 @@ fn server_refuses_requests_without_the_session() {
     let token = server.token();
     let wrong = format!("rsdirstat-{}={}", server.port(), "0".repeat(token.len()));
     for cookie in ["", wrong.as_str()] {
-        for path in ["/volumes", "/start", "/ws", "/", "/main.css", "/no-such-file"] {
+        for path in ["/volumes", "POST /start", "/ws", "/", "/main.css", "/no-such-file"] {
             assert_eq!(
                 http_status(&server, path, None, &[("Cookie", cookie)]),
                 403,
@@ -884,6 +901,8 @@ fn server_refuses_requests_without_the_session() {
     // The token buys the cookie and nothing else, whatever path it comes with.
     let volumes = http_response(&server, &format!("/volumes?token={token}"), None, &[("Cookie", "")]);
     assert!(volumes.contains("http-equiv=refresh"), "{volumes}");
+    let start = format!("POST /start?token={token}");
+    assert_eq!(http_status(&server, &start, None, &[("Cookie", "")]), 403);
 
     for path in ["/volumes", "/main.css", "/"] {
         assert_eq!(http_status(&server, path, None, &[]), 200, "{path} with the cookie");
@@ -893,9 +912,10 @@ fn server_refuses_requests_without_the_session() {
 }
 
 /// The API endpoints are only for the app's own page. A page on another site can make a browser
-/// send them a request (an `<img src=…/start>` carries no `Origin`), but the browser labels it
+/// send them a request (an `<img src=…/volumes>` carries no `Origin`), but the browser labels it
 /// cross-site. A page on another port of this machine is another server's, though its requests carry
-/// the session's cookie (browsers send a host's cookies to all its ports).
+/// the session's cookie (browsers send a host's cookies to all its ports). And `/start`, which
+/// changes what the server does, takes no GET, which is what a link or an image asks for.
 #[test]
 fn server_refuses_cross_site_api_requests() {
     let server = TestServer::start_picker();
@@ -907,18 +927,21 @@ fn server_refuses_cross_site_api_requests() {
             "{site}"
         );
     }
-    assert_eq!(
-        http_status(&server, "/volumes", None, &[("Origin", &own_origin)]),
-        200,
-        "{own_origin}"
-    );
+    let own_page = [("Sec-Fetch-Site", "same-origin"), ("Origin", own_origin.as_str())];
+    for path in ["/volumes", "POST /start"] {
+        assert_eq!(http_status(&server, path, None, &own_page), 200, "{path}");
+    }
+    assert_eq!(http_status(&server, "/start", None, &own_page), 405, "GET /start");
+
     let other_port = server.port().wrapping_add(1).max(1);
     let other_origins = [
         "http://attacker.example".to_string(),
         format!("http://127.0.0.1:{other_port}"),
         format!("http://localhost:{other_port}"),
     ];
-    for path in ["/start", "/volumes"] {
+    // A plain GET of `/ws` is refused for not asking to upgrade (400) if it gets that far; these
+    // are refused before.
+    for path in ["POST /start", "/volumes", "/ws"] {
         for site in ["cross-site", "same-site"] {
             assert_eq!(
                 http_status(&server, path, None, &[("Sec-Fetch-Site", site)]),
@@ -934,6 +957,15 @@ fn server_refuses_cross_site_api_requests() {
             );
         }
     }
+
+    // A real WebSocket handshake, with the cookie, from the page of another site or of another
+    // server: browsers always name its origin in one.
+    for origin in &other_origins {
+        let (_, status) = upgrade(&server, &[("Origin", origin)]);
+        assert!(status.starts_with("HTTP/1.1 403"), "{origin}: {status}");
+    }
+    let (_, status) = upgrade(&server, &[("Origin", &own_origin)]);
+    assert!(status.starts_with("HTTP/1.1 101"), "{own_origin}: {status}");
 }
 
 /// Each tab has its own view: zooming into a folder or filtering in one tab leaves another tab
