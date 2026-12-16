@@ -3,10 +3,12 @@
 //! open the root and how to read one directory ([`run_scan`]'s `read_dir`), reporting each entry,
 //! and each failure, to a [`DirSink`].
 
+use std::any::Any;
 use std::borrow::Cow;
 use std::fmt::Display;
 use std::io::{self, ErrorKind};
 use std::num::NonZeroUsize;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
@@ -484,7 +486,14 @@ where
             entries: 0,
             left_out: false,
         };
-        read_dir(&job, &mut buffer, &mut sink);
+        // A panic in the platform's code (a parser meeting an entry it didn't expect, say) mustn't
+        // take the worker with it: unwinding past `finish_one` would leave the directory pending
+        // for good, and the scan would end as stalled, naming it as stuck, with one thread fewer
+        // in the meantime. What was found before it still counts, its subdirectories included,
+        // which no other route to them would read now that they are marked as visited.
+        if let Err(panic) = panic::catch_unwind(AssertUnwindSafe(|| read_dir(&job, &mut buffer, &mut sink))) {
+            sink.panicked(&*panic);
+        }
         let DirSink {
             files: DirFiles { mtime, files },
             children,
@@ -597,7 +606,14 @@ impl<H> DirSink<'_, H> {
         }
     }
 
-    fn report(&self, error: &io::Error, what: impl Display) {
+    /// Report that reading the directory panicked, with `payload`: its message goes to stderr with
+    /// the directory's path, and the scan ends [`ScanOutcome::Incomplete`], as when listing it
+    /// fails.
+    fn panicked(&self, payload: &(dyn Any + Send)) {
+        self.report(panic_message(payload), "reading it panicked");
+    }
+
+    fn report(&self, error: impl Display, what: impl Display) {
         eprintln!(
             "Can't read {}: {what}: {error}",
             plain_path(Path::new(self.dir_path)).display()
@@ -618,6 +634,16 @@ impl<H> DirSink<'_, H> {
             self.shared.queue.record_progress();
         }
     }
+}
+
+/// The message a panic was raised with: `panic!("literal")` raises a `&str`, and a formatted one a
+/// `String`; anything else (`panic_any`) has none to show.
+fn panic_message(payload: &(dyn Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("no message")
 }
 
 struct QueueState<T> {
@@ -1176,6 +1202,60 @@ mod tests {
                 .any(|event| matches!(event, ScanEvent::Dir { files, .. } if files.len() == 1)),
             "what was read is still sent"
         );
+    }
+
+    /// A `read_dir` that panics doesn't take its worker with it: the scan goes on, on its one
+    /// thread, to read the subdirectory found before the panic, and ends incomplete, not stalled,
+    /// with what the directory held until then.
+    #[test]
+    fn a_read_that_panicked_makes_the_scan_incomplete() {
+        let (tx, rx) = mpsc::channel();
+        run_scan_timed(
+            Started::new("/root".into(), tx),
+            1,
+            1,
+            Arc::default(),
+            1,
+            timing(NEVER, Duration::from_millis(10)),
+            |job: &DirJob<u64>, _: &mut [u8], sink: &mut DirSink<'_, u64>| {
+                sink.file("a", 10, 0, None);
+                if job.handle == 1 {
+                    sink.dir(2, "sub", 2);
+                    panic!("an entry it didn't expect");
+                }
+            },
+        );
+        let events: Vec<_> = rx.iter().collect();
+        assert!(
+            matches!(
+                events.last(),
+                Some(ScanEvent::ScanDone {
+                    outcome: ScanOutcome::Incomplete
+                })
+            ),
+            "{events:?}"
+        );
+        for id in [1, 2] {
+            assert!(
+                events.iter().any(
+                    |event| matches!(event, ScanEvent::Dir { id: dir, files, .. } if *dir == id && files.len() == 1)
+                ),
+                "directory {id} is sent with its file: {events:?}"
+            );
+        }
+    }
+
+    /// A panic's message, whichever way it was raised, is what the report shows.
+    #[test]
+    fn a_panic_is_reported_with_its_message() {
+        let message = |payload: Box<dyn Any + Send>| panic_message(&*payload).to_owned();
+        assert_eq!(message(Box::new("literal")), "literal");
+        assert_eq!(message(Box::new(format!("formatted {}", 1))), "formatted 1");
+        assert_eq!(message(Box::new(42)), "no message");
+
+        let shared = shared();
+        sink(&shared, "/a").panicked(&"literal");
+        assert!(shared.failed.load(Ordering::Relaxed), "the scan ends incomplete");
     }
 
     /// A second name of a file already counted adds no bytes, but its directory is as new as it.
