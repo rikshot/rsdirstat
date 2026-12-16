@@ -321,14 +321,20 @@ impl DirTree {
         }
     }
 
-    /// `name` is taken by value so a scanner's `String` moves in without a second allocation.
+    /// Add directory `id`, in `parent` (0 for the root), whose own files total `size` bytes and
+    /// are newest at `mtime`; both count in its totals and those of every directory above it, all
+    /// marked changed. `name` is taken by value so a scanner's `String` moves in without a second
+    /// allocation.
     pub fn insert_dir(&mut self, id: u64, parent: u64, name: impl Into<Box<str>>, size: u64, mtime: i64) {
         self.insert_dir_deferred(id, parent, name, size, mtime);
-        self.propagate(id, size, mtime);
+        self.propagate(parent, size, mtime);
     }
 
-    /// `insert_dir`, but leaving the totals of the directories above it to `recompute_totals`
-    /// (which `ScanDone` runs), for a caller with no use for them before then.
+    /// `insert_dir`, but counting `size` and `mtime` only in the directory's own totals: those of
+    /// the directories above it stay short, and their `changed` as it was, so a view of them (or
+    /// `FilteredSizes`) wouldn't see the change, until `recompute_totals`, which `ScanDone` runs.
+    /// For a caller that looks only at the finished tree, as the CLI does, which saves the walk up
+    /// from every directory.
     pub fn insert_dir_deferred(&mut self, id: u64, parent: u64, name: impl Into<Box<str>>, size: u64, mtime: i64) {
         let name = name.into();
         if parent == 0 {
@@ -342,12 +348,16 @@ impl DirTree {
         self.update_mtime_range(mtime);
 
         // A child's events can precede its own `Dir` event, so the node may already exist (holding
-        // those children/files); either way only the directory's own fields are (re)set here.
+        // those children/files, and their totals); either way only the directory's own fields are
+        // set here, and its own size and mtime added to its totals.
         let node = self.nodes.entry(id).or_default();
         node.parent = parent;
         node.name = name;
         node.direct_size = size;
         node.direct_mtime = mtime;
+        node.size = node.size.saturating_add(size);
+        node.mtime = node.mtime.max(mtime);
+        node.changed = self.changes;
     }
 
     /// A directory's scanned files, added with one lookup of its node.
@@ -382,7 +392,7 @@ impl DirTree {
     }
 
     /// Add `size` to the size of `node_id` and of every directory above it, bring their newest
-    /// modification time up to `mtime`, and mark them changed.
+    /// modification time up to `mtime`, and mark them changed. Nothing for 0, the root's parent.
     fn propagate(&mut self, node_id: u64, size: u64, mtime: i64) {
         let mut current = node_id;
         while let Some(node) = self.nodes.get_mut(&current) {
@@ -833,6 +843,23 @@ mod tests {
         tree.recompute_totals();
         assert_eq!(tree.nodes[&2].mtime, 900, "and after it");
         assert_eq!(tree.nodes[&3].mtime, 500);
+    }
+
+    /// A deferred insert counts the directory in its own totals and marks it changed, but leaves
+    /// the directories above it to `recompute_totals`.
+    #[test]
+    fn a_deferred_insert_leaves_only_the_directories_above_it_stale() {
+        let mut tree = DirTree::new();
+        tree.apply(ScanEvent::ScanStart { root: "/root".into() });
+        tree.insert_dir_deferred(1, 0, "root", 5, 100);
+        tree.changes = 7;
+        tree.insert_dir_deferred(2, 1, "child", 10, 300);
+        let child = &tree.nodes[&2];
+        assert_eq!((child.size, child.mtime, child.changed), (10, 300, 7));
+        let root = &tree.nodes[&1];
+        assert_eq!((root.size, root.mtime, root.changed), (5, 100, 1), "not walked up to");
+        tree.recompute_totals();
+        assert_eq!((tree.nodes[&1].size, tree.nodes[&1].mtime), (15, 300));
     }
 
     #[test]

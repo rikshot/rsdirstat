@@ -1,3 +1,13 @@
+//! The hues the treemap's rects are drawn in: degrees on the HSL colour wheel, 0 to 359, which the
+//! page turns into a colour of its own saturation and lightness. In Type mode a file takes its
+//! type's hue and a folder a hue hashed from its name; in Age mode anything takes a hue from red
+//! (oldest) to green (newest) by its modification time.
+
+/// The hue a folder drawn as one block takes in Type mode: a hash of its name, so a folder keeps
+/// its colour from one scan, view or platform to the next, and folders side by side seldom share
+/// one. The hash is Java's `String.hashCode` (`h = 31 * h + unit`, wrapping at 32 bits) over the
+/// name's UTF-16 code units, as JavaScript sees a string, taken modulo 360 (always non-negative).
+/// Also the hue of an extension whose type has none of its own (see [`hue_for_extension`]).
 pub fn hash_name(name: &str) -> u16 {
     let mut hash: i32 = 0;
     for code_unit in name.encode_utf16() {
@@ -6,10 +16,20 @@ pub fn hash_name(name: &str) -> u16 {
     hash.rem_euclid(360) as u16
 }
 
+/// The hue Type mode gives a folder's "(other files)", the files too small to draw on their own:
+/// one from the folder's node id, so that each folder's differs and stays put as the scan streams
+/// in. Knuth's multiplicative hash (the id times 2654435761, about 2^32 divided by the golden
+/// ratio, wrapping at 64 bits), whose bits from the 16th up are taken modulo 360.
 pub fn hash_id_to_hue(id: u64) -> u16 {
     ((id.wrapping_mul(2654435761) >> 16) % 360) as u16
 }
 
+/// The hue Type mode draws a file with `extension` (any case) in, by the top level of the first
+/// MIME type `mime_guess` gives it, in bands far enough apart to tell at a glance: video 220
+/// (blue), audio 280 (violet), image 130 (green), text 55 (yellow), font 310 (magenta), and
+/// application 5 (red), which is also what an extension `mime_guess` doesn't know gets, as
+/// `application/octet-stream`. The rarer top levels (`model`, `message`, `chemical`, ...) take
+/// [`hash_name`] of the extension, each its own.
 pub fn hue_for_extension(extension: &str) -> u16 {
     // The type's top level is what comes before the `/`: `mime_guess`'s table writes it in lower
     // case, as `Mime::type_` gives it, without making a `Mime` of it.
@@ -28,7 +48,8 @@ pub fn hue_for_extension(extension: &str) -> u16 {
 }
 
 /// The extension of the file `name` that its colour goes by: what follows its last dot, if that
-/// is 1 to 10 bytes long. A longer one is no type's (a hash, a date, a version).
+/// is 1 to 10 bytes long; a longer one is taken for part of the name. A dotfile's (`.bashrc`) is
+/// the rest of its name.
 pub fn extension(name: &str) -> Option<&str> {
     name.rsplit_once('.')
         .map(|(_, extension)| extension)
@@ -43,6 +64,10 @@ pub fn file_hue(name: &str) -> u16 {
 /// The hue Age mode gives what it can't place between oldest and newest: yellow, midway.
 pub const UNDATED_HUE: u16 = 60;
 
+/// The hue Age mode draws something modified at `mtime` (Unix seconds) in, by where it falls
+/// between the tree's oldest and newest modification times, `min_time` and `max_time`: from 0
+/// (red) for the oldest to 120 (green) for the newest, linearly, clamped to that band. Something
+/// undated (`mtime` 0 or before), or a tree whose files all share one time, is [`UNDATED_HUE`].
 pub fn age_hue(mtime: i64, min_time: i64, max_time: i64) -> u16 {
     if max_time <= min_time || mtime <= 0 {
         return UNDATED_HUE;

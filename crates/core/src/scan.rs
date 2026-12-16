@@ -1,7 +1,11 @@
-//! The platform-independent half of a scan: the worker threads, the work queue, each directory's
+//! What the scans of every platform share: the worker threads, the work queue, each directory's
 //! bookkeeping, and which failures to read one are expected. A platform crate supplies only how to
 //! open the root and how to read one directory ([`run_scan`]'s `read_dir`), reporting each entry,
 //! and each failure, to a [`DirSink`].
+//!
+//! The two Unix scanners, Linux's and macOS's, also share how they open directories, which is here
+//! too, built only on Unix: `open_root`, which first raises the process's descriptor limit, and
+//! `UnixDir` with `DirJob::open`, which opens each directory only once a worker takes it.
 
 use std::any::Any;
 use std::borrow::Cow;
