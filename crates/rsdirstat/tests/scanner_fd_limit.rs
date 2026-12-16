@@ -26,7 +26,13 @@ fn a_tree_wider_than_the_fd_limit_is_scanned_in_full() {
         rlim_cur: limit as libc::rlim_t,
         rlim_max: limit as libc::rlim_t,
     };
-    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &rlim) }, 0);
+    // SAFETY: `setrlimit` only reads `rlim`, a valid `rlimit` that outlives the call.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &rlim) } != 0 {
+        panic!(
+            "couldn't lower the descriptor limit to {limit}: {}",
+            std::io::Error::last_os_error()
+        );
+    }
 
     let tree = common::scan_to_tree(dir.path());
     assert_eq!(tree.nodes.len() as u64, dirs + 1, "every subdirectory is found");

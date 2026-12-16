@@ -228,22 +228,47 @@ impl TestServer {
         if let Ok(Some(status)) = self.child.try_wait() {
             return status;
         }
-        #[cfg(unix)]
-        unsafe {
-            libc::kill(self.child.id() as i32, libc::SIGTERM);
-        }
-        // Sent to the server's own process group (see `spawn`).
-        #[cfg(windows)]
-        unsafe {
-            windows_sys::Win32::System::Console::GenerateConsoleCtrlEvent(
-                windows_sys::Win32::System::Console::CTRL_BREAK_EVENT,
-                self.child.id(),
-            );
-        }
-        self.wait_for_exit(Duration::from_secs(10)).unwrap_or_else(|| {
+        let stopped = match ask_to_stop(&self.child) {
+            Ok(()) => self.wait_for_exit(Duration::from_secs(10)),
+            // Nothing will stop it but a kill, so no use waiting for one.
+            Err(error) => {
+                eprintln!("couldn't ask the server to stop ({error}), so killing it: its coverage data is lost");
+                None
+            }
+        };
+        stopped.unwrap_or_else(|| {
             let _ = self.child.kill();
             self.child.wait().expect("failed to wait for rsdirstat")
         })
+    }
+}
+
+/// Send `child` SIGTERM, as a terminal's `kill` does.
+#[cfg(unix)]
+fn ask_to_stop(child: &Child) -> std::io::Result<()> {
+    let pid = libc::pid_t::try_from(child.id()).expect("a process id fits a pid_t");
+    // SAFETY: `kill` takes two integers and touches none of this process's memory. And it reaches
+    // the server, not another process that has taken its id: the caller found the child still
+    // running, and until it is waited for, even once it has exited, its id stays its own.
+    if unsafe { libc::kill(pid, libc::SIGTERM) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Send `child` Ctrl+Break, as pressing it in its console would. It goes to the child's process
+/// group, which is the child alone (see `TestServer::spawn`).
+#[cfg(windows)]
+fn ask_to_stop(child: &Child) -> std::io::Result<()> {
+    use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
+    // SAFETY: `GenerateConsoleCtrlEvent` takes two integers and touches none of this process's
+    // memory. And the group it signals is the server's alone: the caller found the child still
+    // running, and until it is waited for, even once it has exited, its id stays its own.
+    if unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, child.id()) } != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
     }
 }
 

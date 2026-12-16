@@ -209,6 +209,7 @@ fn scanner_unicode_filenames() {
 #[cfg(unix)]
 #[test]
 fn scanner_leaves_out_unreadable_directories() {
+    // SAFETY: `geteuid` takes nothing, touches no memory of ours and can't fail.
     if unsafe { libc::geteuid() } == 0 {
         eprintln!("skipped: root can open any directory");
         return;
