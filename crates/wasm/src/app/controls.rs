@@ -1,7 +1,7 @@
 use super::dom::{delegated_attribute, listen, log_error, set_hidden, with_app};
 use super::network::fetch_volumes;
 use super::*;
-use crate::logic::treemap_label;
+use crate::logic::{filter_message, treemap_label};
 
 impl TreemapApp {
     pub(super) fn install_event_listeners(&self) -> Result<(), JsValue> {
@@ -111,22 +111,13 @@ impl TreemapApp {
     /// Send the filter as the toolbar has it, superseding a debounced send still pending.
     pub(super) fn send_filter_now(&mut self) -> Result<(), JsValue> {
         self.cancel_filter_send();
-        let extensions = self
-            .chrome
-            .filter_ext_input
-            .value()
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(Box::from)
-            .collect();
-        let min_value = self.chrome.filter_min_input.value().parse::<f64>().unwrap_or(0.0);
-        let min_unit = self.chrome.filter_min_unit_select.value().parse::<u64>().unwrap_or(1);
-        self.send_message(ClientMessage::Filter {
-            extensions,
-            min_size: (min_value * min_unit as f64).floor() as u64,
-            name_pattern: self.chrome.filter_name_input.value().trim().to_string(),
-        })
+        let chrome = &self.chrome;
+        self.send_message(filter_message(
+            &chrome.filter_ext_input.value(),
+            &chrome.filter_name_input.value(),
+            &chrome.filter_min_input.value(),
+            &chrome.filter_min_unit_select.value(),
+        ))
     }
 
     /// The breadcrumb of the folder in view: a button for each folder from the root down to it,

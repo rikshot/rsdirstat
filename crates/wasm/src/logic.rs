@@ -62,6 +62,55 @@ pub(crate) fn treemap_label(breadcrumb: &[BreadcrumbEntry], separator: char) -> 
     format!("Treemap of {}", join_path(&names, separator))
 }
 
+/// The filter message for the toolbar's fields as typed: `extensions` comma-separated, `name` a
+/// part of a name, and a minimum size of `min_value` times `min_unit` bytes (the unit menu's
+/// values). A field that doesn't parse filters nothing, as an empty one doesn't.
+pub(crate) fn filter_message(extensions: &str, name: &str, min_value: &str, min_unit: &str) -> ClientMessage {
+    let extensions = extensions
+        .split(',')
+        .map(str::trim)
+        .filter(|extension| !extension.is_empty())
+        .map(Box::from)
+        .collect();
+    let min_value = min_value.parse::<f64>().unwrap_or(0.0);
+    let min_unit = min_unit.parse::<u64>().unwrap_or(1);
+    ClientMessage::Filter {
+        extensions,
+        min_size: (min_value * min_unit as f64).floor() as u64,
+        name_pattern: name.trim().to_string(),
+    }
+}
+
+/// Reconnection attempts before the page gives up: the server exits a few seconds after its last
+/// tab leaves, so one that stays away this long is gone, and a tab that kept asking would never
+/// say so.
+const MAX_RECONNECT_ATTEMPTS: u32 = 10;
+
+/// How long to wait, in ms, before reconnection attempt `attempt` (counted from 1), or `None` once
+/// there have been `MAX_RECONNECT_ATTEMPTS`. The wait doubles from 1s up to a cap of 30s (1, 2, 4,
+/// 8, 16, 30, 30, ...), so a server that is gone isn't asked again and again.
+pub(crate) fn reconnect_delay(attempt: u32) -> Option<u32> {
+    (attempt <= MAX_RECONNECT_ATTEMPTS).then(|| (1000u32 << attempt.saturating_sub(1).min(5)).min(30_000))
+}
+
+/// Where the tooltip goes, as `(left, top)`, for the pointer at `pointer`: 14px below and right of
+/// it, or flipped to above or left of it on an axis where it would come within 8px of the window's
+/// edge. `tooltip` is the tooltip's size and `window` the window's inner size.
+pub(crate) fn tooltip_position(pointer: (f64, f64), tooltip: (f64, f64), window: (f64, f64)) -> (f64, f64) {
+    let place = |pointer: f64, size: f64, window: f64| {
+        let after = pointer + 14.0;
+        if after + size > window - 8.0 {
+            pointer - size - 8.0
+        } else {
+            after
+        }
+    };
+    (
+        place(pointer.0, tooltip.0, window.0),
+        place(pointer.1, tooltip.1, window.1),
+    )
+}
+
 /// The font size, in px, of a file's name in a rect with `available_width` × `available_height`
 /// inside its padding, or `None` if the rect has no room for a label. As large as lets a name of
 /// `name_chars` characters fit across and fill under half the height, within 9 to 14px.
@@ -674,6 +723,61 @@ mod tests {
             },
         ];
         assert_eq!(treemap_label(&breadcrumb, '/'), "Treemap of /usr");
+    }
+
+    #[test]
+    fn filter_message_reads_the_toolbar() {
+        assert_eq!(
+            filter_message(" mp4, ,JPG ,", "  main ", "1.5", "1024"),
+            ClientMessage::Filter {
+                extensions: vec!["mp4".into(), "JPG".into()],
+                min_size: 1536,
+                name_pattern: "main".into(),
+            }
+        );
+        // Empty or unreadable fields filter nothing.
+        assert_eq!(
+            filter_message("", "", "", "MiB"),
+            ClientMessage::Filter {
+                extensions: Vec::new(),
+                min_size: 0,
+                name_pattern: String::new(),
+            }
+        );
+        assert!(matches!(
+            filter_message("", "", "2", "x"),
+            ClientMessage::Filter { min_size: 2, .. }
+        ));
+        assert!(matches!(
+            filter_message("", "", "-3", "1"),
+            ClientMessage::Filter { min_size: 0, .. }
+        ));
+    }
+
+    #[test]
+    fn reconnect_delay_backs_off_then_gives_up() {
+        let delays: Vec<Option<u32>> = (1..=11).map(reconnect_delay).collect();
+        assert_eq!(
+            delays,
+            [1, 2, 4, 8, 16, 30, 30, 30, 30, 30]
+                .map(|seconds| Some(seconds * 1000))
+                .into_iter()
+                .chain([None])
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn tooltip_flips_away_from_the_windows_edges() {
+        let window = (1000.0, 800.0);
+        let tooltip = (200.0, 100.0);
+        assert_eq!(tooltip_position((100.0, 100.0), tooltip, window), (114.0, 114.0));
+        // Too near the right edge: left of the pointer, still below it.
+        assert_eq!(tooltip_position((900.0, 100.0), tooltip, window), (692.0, 114.0));
+        // Too near the bottom: above it.
+        assert_eq!(tooltip_position((100.0, 700.0), tooltip, window), (114.0, 592.0));
+        // Exactly fitting with the margin stays.
+        assert_eq!(tooltip_position((778.0, 678.0), tooltip, window), (792.0, 692.0));
     }
 
     #[test]

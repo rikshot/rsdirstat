@@ -1,6 +1,6 @@
 use super::dom::{is_hidden, log_error, set_hidden, with_app};
 use super::*;
-use crate::logic::scan_summary;
+use crate::logic::{reconnect_delay, scan_summary};
 
 impl TreemapApp {
     pub(super) fn send_message(&self, message: ClientMessage) -> Result<(), JsValue> {
@@ -181,20 +181,14 @@ impl TreemapApp {
         self.stop_scan_timer()?;
         self.session.ws = None;
 
-        // Give up after a bounded number of attempts so a permanently-gone server (it self-exits a
-        // few seconds after the last client leaves) doesn't leave the tab reconnecting forever.
-        const MAX_ATTEMPTS: u32 = 10;
-        if self.session.reconnect_attempts >= MAX_ATTEMPTS {
+        let attempt = self.session.reconnect_attempts + 1;
+        let Some(delay_ms) = reconnect_delay(attempt) else {
             self.chrome
                 .status_element
                 .set_text_content(Some("Disconnected — server unavailable. Reload to retry."));
             return Ok(());
-        }
-        self.session.reconnect_attempts += 1;
-
-        // Exponential backoff capped at 30s (1, 2, 4, 8, 16, 30, 30, ...), so a server that is gone
-        // isn't asked again and again.
-        let delay_ms = (1000u32 << (self.session.reconnect_attempts - 1).min(5)).min(30_000);
+        };
+        self.session.reconnect_attempts = attempt;
         self.chrome
             .status_element
             .set_text_content(Some(&format!("Disconnected. Reconnecting in {}s...", delay_ms / 1000)));

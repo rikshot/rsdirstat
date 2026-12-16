@@ -1,6 +1,6 @@
 use super::dom::window_inner_size;
 use super::*;
-use crate::logic::{build_hover_state, find_navigable_target_index, find_rect_index};
+use crate::logic::{build_hover_state, find_navigable_target_index, find_rect_index, tooltip_position};
 use rsdirstat_protocol::RectKind;
 
 impl TreemapApp {
@@ -90,16 +90,11 @@ impl TreemapApp {
 
         // Even with nothing hovered, so a tooltip a new layout shows under a resting pointer is
         // already by it.
-        let (tooltip_width, tooltip_height) = self.view.tooltip_size;
-        let mut tip_x = event.client_x() as f64 + 14.0;
-        let mut tip_y = event.client_y() as f64 + 14.0;
-        let (inner_width, inner_height) = window_inner_size(&self.window)?;
-        if tip_x + tooltip_width > inner_width - 8.0 {
-            tip_x = event.client_x() as f64 - tooltip_width - 8.0;
-        }
-        if tip_y + tooltip_height > inner_height - 8.0 {
-            tip_y = event.client_y() as f64 - tooltip_height - 8.0;
-        }
+        let (tip_x, tip_y) = tooltip_position(
+            (event.client_x() as f64, event.client_y() as f64),
+            self.view.tooltip_size,
+            window_inner_size(&self.window)?,
+        );
         let style = self.chrome.tooltip_element.style();
         style.set_property("left", &format!("{tip_x}px"))?;
         style.set_property("top", &format!("{tip_y}px"))
