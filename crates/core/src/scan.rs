@@ -5,7 +5,7 @@
 
 use std::any::Any;
 use std::borrow::Cow;
-use std::fmt::Display;
+use std::fmt::{self, Display};
 use std::hash::BuildHasherDefault;
 use std::io::{self, ErrorKind};
 use std::num::NonZeroUsize;
@@ -170,6 +170,7 @@ pub fn open_root(path: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
 /// hold a descriptor for every queued directory, which a wide tree can push past the process's
 /// limit; every directory that then failed to open would be left out without a word.
 #[cfg(unix)]
+#[derive(Debug)]
 pub enum UnixDir {
     /// The scan root, opened up front so that a root that can't be opened fails the scan.
     Root(Arc<std::os::fd::OwnedFd>),
@@ -333,6 +334,7 @@ impl Timing {
 }
 
 /// A scan that has begun: its `ScanStart` sent, and its root and channel ready for the rest.
+#[derive(Debug)]
 pub struct Started {
     root: PathBuf,
     tx: Sender<ScanEvent>,
@@ -359,6 +361,7 @@ impl Started {
 }
 
 /// One directory waiting to be read.
+#[derive(Debug)]
 pub struct DirJob<H> {
     /// The directory, open or ready to open (see `UnixDir`); dropped once it has been read.
     pub handle: H,
@@ -617,6 +620,21 @@ pub struct DirSink<'a, H> {
     /// Whether the directory is left out, as one that couldn't be opened or listed at all: no `Dir`
     /// is sent for it.
     left_out: bool,
+}
+
+/// The directory being read, and how far its reading has got; not the scan's shared state.
+impl<H> fmt::Debug for DirSink<'_, H> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DirSink")
+            .field("dir_id", &self.dir_id)
+            .field("dir_path", &self.dir_path)
+            .field("root", &self.root)
+            .field("files", &self.files.files.len())
+            .field("children", &self.children.len())
+            .field("entries", &self.entries)
+            .field("left_out", &self.left_out)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<H> DirSink<'_, H> {

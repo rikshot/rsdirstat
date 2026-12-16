@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rsdirstat_protocol::BreadcrumbEntry;
 
@@ -9,6 +9,10 @@ use crate::scan::{ScanEvent, ScanOutcome, ScannedFile};
 /// A file of non-zero size in a directory. Its colour isn't kept: there are millions of files, and
 /// a hue would take each from 32 bytes to 40, worked out under the server's lock on the tree as
 /// each directory arrived; the layout works it out for the few it draws instead.
+///
+/// Its fields are open: a tree hands out its files only by shared reference, so they can't be
+/// changed behind the totals that count them.
+#[derive(Debug)]
 pub struct FileEntry {
     pub name: Box<str>,
     pub size: u64,
@@ -20,7 +24,7 @@ pub type NodeMap<V> = HashMap<u64, V, BuildHasherDefault<NodeIdHasher>>;
 
 /// Hashes a node id by passing it through. Ids come from `scan::node_id`, already a 64-bit mix,
 /// so hashing them again (SipHash is ~4-5× slower per lookup) would be wasted work.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct NodeIdHasher(u64);
 
 impl Hasher for NodeIdHasher {
@@ -40,25 +44,69 @@ impl Hasher for NodeIdHasher {
     }
 }
 
-#[derive(Default)]
+/// A directory in a [`DirTree`]. Read-only outside the tree, which keeps its totals, its links to
+/// its parent and subdirectories, and `changed` in step with one another.
+#[derive(Debug, Default)]
 pub struct DirNode {
-    pub parent: u64,
-    pub name: Box<str>,
+    parent: u64,
+    name: Box<str>,
+    direct_size: u64,
+    size: u64,
+    children: Vec<u64>,
+    files: Vec<FileEntry>,
+    direct_mtime: i64,
+    mtime: i64,
+    changed: u64,
+}
+
+impl DirNode {
+    /// The node id of the directory it is in; 0 for the scan root.
+    pub fn parent(&self) -> u64 {
+        self.parent
+    }
+
+    /// Its name in its parent; for the root, the root's name (see `scan::root_name`).
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     /// Total size of this directory's own files.
-    pub direct_size: u64,
+    pub fn direct_size(&self) -> u64 {
+        self.direct_size
+    }
+
     /// Total size of everything under this directory: its files and all its subdirectories.
-    /// Grows as directories are added during a scan; exact after `recompute_totals`.
-    pub size: u64,
-    pub children: Vec<u64>,
-    pub files: Vec<FileEntry>,
+    /// Grows as directories are added during a scan; exact after [`DirTree::recompute_totals`].
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// The node ids of its subdirectories, in the order they arrived.
+    pub fn children(&self) -> &[u64] {
+        &self.children
+    }
+
+    /// Its own files of non-zero size.
+    pub fn files(&self) -> &[FileEntry] {
+        &self.files
+    }
+
     /// Newest modification time (Unix seconds) of this directory's own files; 0 with none.
-    pub direct_mtime: i64,
+    pub fn direct_mtime(&self) -> i64 {
+        self.direct_mtime
+    }
+
     /// Newest modification time of anything under this directory, which Age mode colours it by: a
     /// folder holding only subfolders is as recent as the newest file in them. Kept up like `size`.
-    pub mtime: i64,
-    /// The tree's `changes` when anything under this directory last changed, so a view of it is
-    /// known to be the same while it stays.
-    pub changed: u64,
+    pub fn mtime(&self) -> i64 {
+        self.mtime
+    }
+
+    /// The tree's [`changes`](DirTree::changes) when anything under this directory last changed,
+    /// so a view of it is known to be the same while it stays.
+    pub fn changed(&self) -> u64 {
+        self.changed
+    }
 }
 
 /// What a directory holds of the files a filter matches: their total size, and the newest of their
@@ -78,7 +126,7 @@ impl FilteredTotal {
     }
 }
 
-#[derive(Clone, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct FilterConfig {
     pub extensions: Vec<Box<str>>,
     pub min_size: u64,
@@ -104,6 +152,7 @@ impl FilterConfig {
 }
 
 /// A `FilterConfig` ready to check files with (see `FilterConfig::matcher`).
+#[derive(Debug)]
 pub struct FileMatcher<'a> {
     filter: &'a FilterConfig,
     /// The name pattern in lower case, if it isn't ASCII; an ASCII one is compared byte by byte.
@@ -152,21 +201,18 @@ fn has_extension(name: &str, extension: &str) -> bool {
         && name[name.len() - extension.len()..].eq_ignore_ascii_case(extension)
 }
 
+/// The directories a scan found, built from its events (see [`DirTree::apply`]). Read through its
+/// getters: it keeps every directory's totals, its links and `changed` in step, which a caller
+/// changing them could break.
+#[derive(Debug)]
 pub struct DirTree {
-    pub nodes: NodeMap<DirNode>,
-    pub root_id: Option<u64>,
-    /// The scan root as people see it (from `ScanStart`); `full_path` joins names onto it.
-    pub root_path: PathBuf,
-    pub mtime_range: (i64, i64),
-    /// How many scans have started on this tree (each `ScanStart` applied replaces its contents),
-    /// so a change means it holds a different scan.
-    pub scans: u64,
-    /// How many scanner events have been applied, so an unchanged count means an unchanged tree.
-    pub changes: u64,
-    /// Whether the scan read everything: set by a `ScanDone` for a complete scan, so false while it
-    /// runs, and after one that left something out (a stall, a read that failed) or never reported how
-    /// it ended.
-    pub complete: bool,
+    nodes: NodeMap<DirNode>,
+    root_id: Option<u64>,
+    root_path: PathBuf,
+    mtime_range: Option<(i64, i64)>,
+    scans: u64,
+    changes: u64,
+    complete: bool,
 }
 
 impl Default for DirTree {
@@ -181,11 +227,68 @@ impl DirTree {
             nodes: NodeMap::default(),
             root_id: None,
             root_path: PathBuf::new(),
-            mtime_range: (i64::MAX, 0),
+            mtime_range: None,
             scans: 0,
             changes: 0,
             complete: false,
         }
+    }
+
+    /// Every directory in the tree, by node id.
+    pub fn nodes(&self) -> &NodeMap<DirNode> {
+        &self.nodes
+    }
+
+    /// The directory `id`, if the tree has it.
+    pub fn node(&self, id: u64) -> Option<&DirNode> {
+        self.nodes.get(&id)
+    }
+
+    /// The scan root's node id, once its `Dir` has arrived.
+    pub fn root_id(&self) -> Option<u64> {
+        self.root_id
+    }
+
+    /// The scan root as people see it (from `ScanStart`); `full_path` joins names onto it.
+    pub fn root_path(&self) -> &Path {
+        &self.root_path
+    }
+
+    /// The oldest and newest modification times (Unix seconds) of anything in the tree, which Age
+    /// mode colours relative to; `None` until something with a date (after 1970) has arrived.
+    pub fn mtime_range(&self) -> Option<(i64, i64)> {
+        self.mtime_range
+    }
+
+    /// How many scans have started on this tree (each `ScanStart` applied replaces its contents),
+    /// so a change means it holds a different scan.
+    pub fn scans(&self) -> u64 {
+        self.scans
+    }
+
+    /// How many times the tree has changed: every scanner event applied, and every `take_nodes`.
+    /// An unchanged count means an unchanged tree.
+    pub fn changes(&self) -> u64 {
+        self.changes
+    }
+
+    /// Whether the scan read everything: set by a `ScanDone` for a complete scan, so false while it
+    /// runs, and after one that left something out (a stall, a read that failed) or never reported
+    /// how it ended.
+    pub fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    /// Empty the tree, keeping its root path and counters, and hand its directories to the caller
+    /// to drop. Millions of names take tens of milliseconds to free: a caller holding the tree
+    /// under a lock (the server, about to apply a new scan's `ScanStart`) can free them after
+    /// releasing it.
+    pub fn take_nodes(&mut self) -> NodeMap<DirNode> {
+        self.changes += 1;
+        self.root_id = None;
+        self.mtime_range = None;
+        self.complete = false;
+        std::mem::take(&mut self.nodes)
     }
 
     /// Fold one scanner event into the tree; `ScanDone` finalizes the recursive sizes.
@@ -273,8 +376,8 @@ impl DirTree {
 
     fn update_mtime_range(&mut self, mtime: i64) {
         if mtime > 0 {
-            self.mtime_range.0 = self.mtime_range.0.min(mtime);
-            self.mtime_range.1 = self.mtime_range.1.max(mtime);
+            let (oldest, newest) = self.mtime_range.unwrap_or((mtime, mtime));
+            self.mtime_range = Some((oldest.min(mtime), newest.max(mtime)));
         }
     }
 
@@ -589,7 +692,7 @@ mod tests {
         assert_eq!(tree.nodes[&1].direct_size, 15);
         assert_eq!(tree.nodes[&2].direct_size, 7);
         assert_eq!(tree.nodes[&1].size, 22, "a subdirectory's size reaches its parent");
-        assert_eq!(tree.mtime_range, (1, 5));
+        assert_eq!(tree.mtime_range(), Some((1, 5)));
     }
 
     /// A file takes no more than its name, size and mtime: the tree holds millions.
@@ -628,10 +731,10 @@ mod tests {
     #[test]
     fn new_tree_is_empty() {
         let tree = DirTree::new();
-        assert!(tree.nodes.is_empty());
-        assert!(tree.root_id.is_none());
-        assert_eq!(tree.root_path, PathBuf::new());
-        assert_eq!(tree.mtime_range, (i64::MAX, 0));
+        assert!(tree.nodes().is_empty());
+        assert!(tree.root_id().is_none());
+        assert_eq!(tree.root_path(), Path::new(""));
+        assert_eq!(tree.mtime_range(), None);
     }
 
     #[test]
@@ -829,44 +932,60 @@ mod tests {
         tree.apply(ScanEvent::ScanStart {
             root: "/mnt/data".into(),
         });
-        assert!(tree.nodes.is_empty());
-        assert!(tree.root_id.is_none());
-        assert_eq!(tree.root_path, PathBuf::from("/mnt/data"));
-        assert_eq!(tree.mtime_range, (i64::MAX, 0));
-        assert_eq!((tree.scans, tree.changes), (1, 1), "only the counters carry over");
+        assert!(tree.nodes().is_empty());
+        assert!(tree.root_id().is_none());
+        assert_eq!(tree.root_path(), Path::new("/mnt/data"));
+        assert_eq!(tree.mtime_range(), None);
+        assert_eq!((tree.scans(), tree.changes()), (1, 1), "only the counters carry over");
+    }
+
+    /// Taking the nodes leaves an empty tree, as a new scan's would be, and counts as a change.
+    #[test]
+    fn taking_the_nodes_empties_the_tree() {
+        let mut tree = tree_at_home();
+        tree.apply(ScanEvent::ScanDone {
+            outcome: ScanOutcome::Complete,
+        });
+        let changes = tree.changes();
+        let nodes = tree.take_nodes();
+        assert_eq!(nodes.len(), 4);
+        assert!(tree.nodes().is_empty() && tree.root_id().is_none() && tree.mtime_range().is_none());
+        assert!(!tree.is_complete());
+        assert_eq!(tree.root_path(), Path::new("/home/user"));
+        assert_eq!(tree.changes(), changes + 1);
     }
 
     #[test]
     fn mtime_range_tracks_min_max() {
         let tree = sample_tree();
         // mtimes: 1000, 2000, 3000, 4000
-        assert_eq!(tree.mtime_range, (1000, 4000));
+        assert_eq!(tree.mtime_range(), Some((1000, 4000)));
     }
 
     #[test]
     fn mtime_range_ignores_zero() {
         let mut tree = DirTree::new();
         tree.insert_dir(1, 0, "root", 0, 0);
-        // zero mtime ignored, range stays at initial
-        assert_eq!(tree.mtime_range, (i64::MAX, 0));
+        // zero mtime ignored: still no range
+        assert_eq!(tree.mtime_range(), None);
         tree.insert_dir(2, 1, "child", 10, 500);
-        assert_eq!(tree.mtime_range, (500, 500));
+        assert_eq!(tree.mtime_range(), Some((500, 500)));
     }
 
     #[test]
     fn mtime_range_ignores_negative() {
         let mut tree = DirTree::new();
         tree.insert_dir(1, 0, "root", 0, -1);
-        assert_eq!(tree.mtime_range, (i64::MAX, 0));
+        assert_eq!(tree.mtime_range(), None);
         tree.insert_dir(2, 1, "child", 10, 100);
-        assert_eq!(tree.mtime_range, (100, 100));
+        assert_eq!(tree.mtime_range(), Some((100, 100)));
     }
 
     #[test]
     fn mtime_range_from_files() {
         let mut tree = DirTree::new();
         tree.add_dir(1, 0, "root", &[("a.txt", 10, 100), ("b.txt", 20, 900)]);
-        assert_eq!(tree.mtime_range, (100, 900));
+        assert_eq!(tree.mtime_range(), Some((100, 900)));
     }
 
     #[test]

@@ -40,9 +40,12 @@ pub fn file_hue(name: &str) -> u16 {
     extension(name).map_or(0, hue_for_extension)
 }
 
+/// The hue Age mode gives what it can't place between oldest and newest: yellow, midway.
+pub const UNDATED_HUE: u16 = 60;
+
 pub fn age_hue(mtime: i64, min_time: i64, max_time: i64) -> u16 {
     if max_time <= min_time || mtime <= 0 {
-        return 60;
+        return UNDATED_HUE;
     }
     // Clamp: during a streaming scan the range can still be growing, so an mtime above the
     // current max would otherwise push the hue past the intended 0..=120 band.

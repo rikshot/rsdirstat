@@ -35,6 +35,6 @@ fn a_tree_wider_than_the_fd_limit_is_scanned_in_full() {
     }
 
     let tree = common::scan_to_tree(dir.path());
-    assert_eq!(tree.nodes.len() as u64, dirs + 1, "every subdirectory is found");
-    assert_eq!(tree.nodes[&tree.root_id.unwrap()].size, dirs, "and read");
+    assert_eq!(tree.nodes().len() as u64, dirs + 1, "every subdirectory is found");
+    assert_eq!(tree.nodes()[&tree.root_id().unwrap()].size(), dirs, "and read");
 }

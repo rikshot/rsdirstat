@@ -92,7 +92,7 @@ fn main() -> Result<()> {
         handle.join().map_err(|_| anyhow::anyhow!("scan thread panicked"))??;
         tree.recompute_totals();
     }
-    if !tree.complete {
+    if !tree.is_complete() {
         eprintln!("Some folders couldn't be read (see above), so these results are incomplete.");
     }
 
@@ -105,7 +105,7 @@ fn main() -> Result<()> {
                 .map(|Reverse((size, parent, name))| (tree.full_path(parent).unwrap_or_default().join(name), size)),
         )
     } else {
-        let mut dirs: Vec<(u64, u64)> = tree.nodes.iter().map(|(&id, node)| (id, node.size)).collect();
+        let mut dirs: Vec<(u64, u64)> = tree.nodes().iter().map(|(&id, node)| (id, node.size())).collect();
         top_n(&mut dirs, top, |&(_, size)| size);
         print_entries(
             dirs.iter()

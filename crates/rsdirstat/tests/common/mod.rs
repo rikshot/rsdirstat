@@ -37,7 +37,7 @@ pub fn tree_from(events: mpsc::Receiver<ScanEvent>) -> DirTree {
     for event in events {
         tree.apply(event);
     }
-    assert!(tree.complete, "the scan must read everything");
+    assert!(tree.is_complete(), "the scan must read everything");
     tree
 }
 

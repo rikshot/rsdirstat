@@ -410,29 +410,29 @@ fn update_tab(state: &AppState, view: &mut ViewConfig) -> (Option<Bytes>, Option
 
     // Checked under the lock the layout is computed under, so a page always hears of a new scan
     // before it gets a layout of it (`ScanStart` clears the page).
-    let scan_start = (view.scan != tree.scans).then(|| {
-        view.scan = tree.scans;
+    let scan_start = (view.scan != tree.scans()).then(|| {
+        view.scan = tree.scans();
         view.view_root = None;
         Bytes::from(wire::ServerMessage::ScanStart.encode())
     });
     let (vw, vh) = view.viewport;
-    let Some(root_id) = tree.root_id.filter(|_| vw > 0.0 && vh > 0.0) else {
+    let Some(root_id) = tree.root_id().filter(|_| vw > 0.0 && vh > 0.0) else {
         return (scan_start, None);
     };
     let view_root = view
         .view_root
-        .filter(|id| tree.nodes.contains_key(id))
+        .filter(|id| tree.nodes().contains_key(id))
         .unwrap_or(root_id);
     let shown = Shown {
-        scan: tree.scans,
+        scan: tree.scans(),
         view_root,
-        changed: tree.nodes[&view_root].changed,
+        changed: tree.nodes()[&view_root].changed(),
         viewport: view.viewport,
         max_depth: view.max_depth,
         color_mode: view.color_mode,
         filter: view.filter.clone(),
         scan_done,
-        age_range: (view.color_mode == wire::ColorMode::Age).then_some(tree.mtime_range),
+        age_range: tree.mtime_range().filter(|_| view.color_mode == wire::ColorMode::Age),
     };
     if view.shown.as_ref() == Some(&shown) {
         return (scan_start, None);
@@ -445,8 +445,8 @@ fn update_tab(state: &AppState, view: &mut ViewConfig) -> (Option<Bytes>, Option
     };
     let layout = layout::compute_layout(&tree, view_root, vw, vh, &config, &mut view.filtered);
     let breadcrumb = tree.breadcrumb(view_root);
-    let dir_count = tree.nodes.len() as u32;
-    let partial = scan_done && !tree.complete;
+    let dir_count = tree.nodes().len() as u32;
+    let partial = scan_done && !tree.is_complete();
     drop(tree);
 
     let payload = wire::LayoutPayload {
@@ -597,7 +597,7 @@ fn relay_scan(
         let mut done = false;
         for event in events.drain(..) {
             if matches!(event, ScanEvent::ScanStart { .. }) {
-                replaced = Some(std::mem::take(&mut tree.nodes));
+                replaced = Some(tree.take_nodes());
             }
             done = matches!(event, ScanEvent::ScanDone { .. });
             tree.apply(event);
@@ -616,7 +616,7 @@ fn relay_scan(
     // Ended under the tree lock, so no tab lays out the final tree still marked as running. A scan
     // that never read its root (it stalled on it, or the scanner stopped) has nothing to show: back
     // to the picker, as for one that couldn't open it.
-    if tree.root_id.is_none() {
+    if tree.root_id().is_none() {
         drop(tree);
         return to_picker();
     }
@@ -888,10 +888,10 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
         let waiting = match *state.scan.phase.lock() {
             ScanPhase::AwaitingPath => Some(picker_mode()),
             ScanPhase::AwaitingStart { .. } => message(wire::ServerMessage::AwaitingStart),
-            ScanPhase::Running { .. } if tree.root_id.is_none() => message(wire::ServerMessage::ScanStart),
+            ScanPhase::Running { .. } if tree.root_id().is_none() => message(wire::ServerMessage::ScanStart),
             ScanPhase::Running { .. } | ScanPhase::Done { .. } => None,
         };
-        (waiting, tree.scans)
+        (waiting, tree.scans())
     };
     if let Some(message) = waiting
         && socket.send(message).await.is_err()

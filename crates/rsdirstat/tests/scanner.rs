@@ -7,7 +7,7 @@ use common::scan_to_tree;
 use rsdirstat_core::tree::{DirTree, FileEntry};
 
 fn files(tree: &DirTree) -> impl Iterator<Item = &FileEntry> {
-    tree.nodes.values().flat_map(|node| &node.files)
+    tree.nodes().values().flat_map(|node| node.files())
 }
 
 fn file_names(tree: &DirTree) -> Vec<&str> {
@@ -15,7 +15,7 @@ fn file_names(tree: &DirTree) -> Vec<&str> {
 }
 
 fn dir_names(tree: &DirTree) -> Vec<&str> {
-    tree.nodes.values().map(|node| &*node.name).collect()
+    tree.nodes().values().map(|node| node.name()).collect()
 }
 
 fn create_test_dir() -> tempfile::TempDir {
@@ -40,7 +40,7 @@ fn scanner_finds_all_directories() {
     let dir = create_test_dir();
     let tree = scan_to_tree(dir.path());
 
-    assert!(tree.root_id.is_some());
+    assert!(tree.root_id().is_some());
 
     let names = dir_names(&tree);
     assert!(names.contains(&"src"), "missing src in {names:?}");
@@ -87,15 +87,15 @@ fn scanner_tree_sizes_are_consistent() {
     let dir = create_test_dir();
     let tree = scan_to_tree(dir.path());
 
-    let root_id = tree.root_id.unwrap();
+    let root_id = tree.root_id().unwrap();
     let size_of = |name: &str| -> u64 {
         let mut named = tree
-            .nodes
+            .nodes()
             .iter()
-            .filter(|&(&id, node)| id != root_id && &*node.name == name);
+            .filter(|&(&id, node)| id != root_id && node.name() == name);
         let (_, node) = named.next().unwrap_or_else(|| panic!("no folder {name}"));
         assert!(named.next().is_none(), "two folders named {name}");
-        node.size
+        node.size()
     };
 
     let nested = "mod deep;".len() as u64;
@@ -104,7 +104,7 @@ fn scanner_tree_sizes_are_consistent() {
     assert_eq!(size_of("nested"), nested, "src/nested");
     assert_eq!(size_of("src"), src, "src");
     assert_eq!(size_of("docs"), docs, "docs");
-    assert_eq!(tree.nodes[&root_id].size, src + docs + 4096, "the root");
+    assert_eq!(tree.nodes()[&root_id].size(), src + docs + 4096, "the root");
 }
 
 #[test]
@@ -112,21 +112,21 @@ fn scanner_parent_child_relationships() {
     let dir = create_test_dir();
     let tree = scan_to_tree(dir.path());
 
-    let root_id = tree.root_id.unwrap();
-    let root = &tree.nodes[&root_id];
+    let root_id = tree.root_id().unwrap();
+    let root = &tree.nodes()[&root_id];
 
     // Root should have children (src, docs) and possibly the root file's parent
-    assert!(!root.children.is_empty());
+    assert!(!root.children().is_empty());
 
     // Find src dir and verify it has nested as a child
     let src_id = root
-        .children
+        .children()
         .iter()
-        .find(|&&id| &*tree.nodes[&id].name == "src")
+        .find(|&&id| tree.nodes()[&id].name() == "src")
         .unwrap();
-    let src = &tree.nodes[src_id];
+    let src = &tree.nodes()[src_id];
     assert!(
-        src.children.iter().any(|&id| &*tree.nodes[&id].name == "nested"),
+        src.children().iter().any(|&id| tree.nodes()[&id].name() == "nested"),
         "src should have nested as a child"
     );
 }
@@ -138,7 +138,7 @@ fn scanner_handles_empty_directory() {
 
     let tree = scan_to_tree(dir.path());
 
-    assert!(tree.root_id.is_some());
+    assert!(tree.root_id().is_some());
     let names = dir_names(&tree);
     assert!(names.contains(&"empty"));
     assert_eq!(files(&tree).count(), 0);
@@ -149,13 +149,13 @@ fn scanner_reports_positive_mtime() {
     let dir = create_test_dir();
     let tree = scan_to_tree(dir.path());
 
-    for node in tree.nodes.values() {
-        if node.parent != 0 {
+    for node in tree.nodes().values() {
+        if node.parent() != 0 {
             assert!(
-                node.mtime > 0,
+                node.mtime() > 0,
                 "dir '{}' has non-positive mtime {}",
-                node.name,
-                node.mtime
+                node.name(),
+                node.mtime()
             );
         }
     }
@@ -186,7 +186,7 @@ fn scanner_counts_names_that_are_not_utf8() {
 
     let tree = scan_to_tree(dir.path());
 
-    assert_eq!(tree.nodes[&tree.root_id.unwrap()].size, 120);
+    assert_eq!(tree.nodes()[&tree.root_id().unwrap()].size(), 120);
     let names = file_names(&tree);
     assert!(names.contains(&"caf\u{FFFD}.bin"), "{names:?}");
     assert!(names.contains(&"inside.bin"), "{names:?}");
@@ -263,17 +263,17 @@ fn reading_the_mft_finds_what_the_folder_walk_finds() {
     // Each folder by path: its id, size, newest file and files.
     type Folders = BTreeMap<String, (u64, u64, i64, Vec<(String, u64)>)>;
     let folders = |tree: &DirTree| -> Folders {
-        tree.nodes
+        tree.nodes()
             .iter()
             .map(|(&id, node)| {
                 let mut files: Vec<_> = node
-                    .files
+                    .files()
                     .iter()
                     .map(|file| (file.name.to_string(), file.size))
                     .collect();
                 files.sort();
                 let path = tree.full_path(id).unwrap().display().to_string();
-                (path, (id, node.size, node.mtime, files))
+                (path, (id, node.size(), node.mtime(), files))
             })
             .collect()
     };
@@ -309,8 +309,8 @@ fn scanner_dedups_hardlinks() {
     fs::hard_link(root.join("original.bin"), root.join("hardlink.bin")).unwrap();
 
     let tree = scan_to_tree(root);
-    let root_id = tree.root_id.unwrap();
-    let root_size = tree.nodes[&root_id].size;
+    let root_id = tree.root_id().unwrap();
+    let root_size = tree.nodes()[&root_id].size();
     assert_eq!(
         root_size, 10_240,
         "hardlinked file should be counted once, got root size {root_size}"

@@ -3,12 +3,13 @@ use std::hash::BuildHasherDefault;
 
 use rsdirstat_protocol::{ColorMode, LayoutRect, MIN_DRAWN_SIDE, RectKind};
 
-use crate::color::{age_hue, extension, hash_id_to_hue, hash_name, hue_for_extension};
+use crate::color::{UNDATED_HUE, age_hue, extension, hash_id_to_hue, hash_name, hue_for_extension};
 use crate::tree::{DirNode, DirTree, FileEntry, FileMatcher, FilterConfig, FilteredTotal, NodeIdHasher, NodeMap};
 
 const MIN_NEST_PX: f64 = 40.0;
 
 /// How a view is laid out.
+#[derive(Debug)]
 pub struct LayoutConfig<'a> {
     pub max_depth: u8,
     pub color_mode: ColorMode,
@@ -16,7 +17,7 @@ pub struct LayoutConfig<'a> {
 }
 
 /// A view's treemap.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Layout {
     /// The size the rects divide up: the view root's, counting with a filter active only the files
     /// it matches, as the rects do.
@@ -28,7 +29,7 @@ pub struct Layout {
 /// root, the view root and the filter stay the same. Filtering visits every file under the view,
 /// too much to repeat for each layout of a big tree that hasn't changed (resizing a window lays it
 /// out many times).
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct FilteredSizes {
     /// What `sizes` were computed for: the view root, as of when it last `changed`, and the filter.
     key: Option<(u64, u64, FilterConfig)>,
@@ -59,13 +60,13 @@ pub fn compute_layout(
     config: &LayoutConfig,
     filtered: &mut FilteredSizes,
 ) -> Layout {
-    let Some(root) = tree.nodes.get(&view_root) else {
+    let Some(root) = tree.node(view_root) else {
         return Layout::default();
     };
     let filtered_sizes = config
         .filter
         .is_active()
-        .then(|| filtered.get(tree, config.filter, view_root, root.changed));
+        .then(|| filtered.get(tree, config.filter, view_root, root.changed()));
     let mut ctx = LayoutCtx {
         tree,
         filtered_sizes,
@@ -146,8 +147,8 @@ impl<'a> LayoutCtx<'a> {
         match self.filtered_sizes {
             Some(totals) => totals.get(&id).copied().unwrap_or_default(),
             None => FilteredTotal {
-                size: node.size,
-                mtime: node.mtime,
+                size: node.size(),
+                mtime: node.mtime(),
             },
         }
     }
@@ -174,8 +175,8 @@ impl<'a> LayoutCtx<'a> {
         }
 
         let mut items: Vec<LayoutItem<'a>> = Vec::new();
-        for &id in &node.children {
-            if let Some(child) = self.tree.nodes.get(&id)
+        for &id in node.children() {
+            if let Some(child) = self.tree.node(id)
                 && let total = self.total(id, child)
                 && total.size > 0
             {
@@ -195,7 +196,7 @@ impl<'a> LayoutCtx<'a> {
             f64::MAX
         };
         let mut residual = FilteredTotal::default();
-        for file in &node.files {
+        for file in node.files() {
             if file.size == 0 || (self.filtered_sizes.is_some() && !self.matcher.matches(&file.name, file.size)) {
                 continue;
             }
@@ -257,7 +258,7 @@ impl<'a> LayoutCtx<'a> {
             let hue = match item.kind {
                 ItemKind::Dir(id, child) => {
                     rect.id = id;
-                    rect.name = child.name.to_string();
+                    rect.name = child.name().to_string();
                     // `max_depth` is the number of levels shown: this rect sits on level `depth + 1`,
                     // so opening it puts its contents on `depth + 2`. Any folder with room opens up,
                     // including one holding only files, which would otherwise stay a solid block at
@@ -266,7 +267,7 @@ impl<'a> LayoutCtx<'a> {
                         rect.kind = RectKind::Container;
                         nest = Some((id, child));
                     }
-                    by_type.then(|| hash_name(&child.name))
+                    by_type.then(|| hash_name(child.name()))
                 }
                 ItemKind::File(file) => {
                     rect.name = file.name.to_string();
@@ -279,9 +280,9 @@ impl<'a> LayoutCtx<'a> {
                     by_type.then(|| hash_id_to_hue(node_id))
                 }
             };
-            rect.hue = hue.unwrap_or_else(|| {
-                let (min_time, max_time) = self.tree.mtime_range;
-                age_hue(item.mtime, min_time, max_time)
+            rect.hue = hue.unwrap_or_else(|| match self.tree.mtime_range() {
+                Some((oldest, newest)) => age_hue(item.mtime, oldest, newest),
+                None => UNDATED_HUE,
             });
             // From the rect's f32 size, exactly as the client computes it, so the contents start
             // right below the header it draws.
@@ -615,7 +616,7 @@ mod tests {
         let first = compute_layout(&tree, 1, 800.0, 600.0, &config, &mut filtered);
         let key = filtered.key.clone();
         let resized = compute_layout(&tree, 1, 640.0, 480.0, &config, &mut filtered);
-        assert!(filtered.key == key, "a resize keeps the sizes");
+        assert_eq!(filtered.key, key, "a resize keeps the sizes");
         assert_eq!((first.size, resized.size), (5_000, 5_000));
         tree.add_dir(3, 1, "lib", &[("lib.rs", 3_000, 1)]);
         let grown = compute_layout(&tree, 1, 640.0, 480.0, &config, &mut filtered);
