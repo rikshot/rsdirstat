@@ -715,12 +715,18 @@ fn relay_scan(
 #[allow_missing = true]
 struct Assets;
 
-/// Serve the embedded frontend. Unknown paths 404.
+/// Serve the embedded frontend. Unknown paths 404, and so do names that start with a dot: none of
+/// the page's do, and trunk leaves its lock file, `.trunk-lock`, in the bundle. Refused here rather
+/// than left out of the bundle, which rust-embed does only with a glob crate's worth of
+/// dependencies.
 async fn static_handler(uri: Uri) -> Response {
     let path = match uri.path().trim_start_matches('/') {
         "" => "index.html",
         p => p,
     };
+    if path.split('/').any(|name| name.starts_with('.')) {
+        return (StatusCode::NOT_FOUND, "Not Found").into_response();
+    }
     match Assets::get(path) {
         Some(content) => {
             let page = path.ends_with(".html");

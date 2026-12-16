@@ -940,6 +940,17 @@ fn server_refuses_requests_without_the_session() {
     assert!(page.contains("cache-control: no-store\r\n"), "{page}");
 }
 
+/// Only the page's own files are served from the bundle: not what trunk leaves in it besides, its
+/// lock file, nor anything else whose name starts with a dot.
+#[test]
+fn server_serves_only_the_pages_files() {
+    let server = TestServer::start_picker();
+    assert_eq!(http_status(&server, "/main.css", None, &[]), 200);
+    for path in ["/.trunk-lock", "/.hidden", "/no-such-file"] {
+        assert_eq!(http_status(&server, path, None, &[]), 404, "{path}");
+    }
+}
+
 /// The API endpoints are only for the app's own page. A page on another site can make a browser
 /// send them a request (an `<img src=…/volumes>` carries no `Origin`), but the browser labels it
 /// cross-site. A page on another port of this machine is another server's, though its requests carry
