@@ -111,7 +111,7 @@ fn newest_mtime(path: &Path) -> SystemTime {
 
 pub struct TestServer {
     child: Child,
-    /// The address it prints, which starts a browser's session: `http://localhost:<port>/?token=…`.
+    /// The address it prints, which starts a browser's session: `http://127.0.0.1:<port>/?token=…`.
     pub url: String,
 }
 

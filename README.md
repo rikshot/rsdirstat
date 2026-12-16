@@ -84,14 +84,16 @@ rsdirstat --no-open [path]     # don't auto-open the browser
 rsdirstat --wait [path]        # show a Start button instead of scanning at once (for profiling)
 ```
 
-`rsdirstat` prints the address it serves (`Listening on http://localhost:<port>/?token=…`) and
+`rsdirstat` prints the address it serves (`Listening on http://127.0.0.1:<port>/?token=…`) and
 opens it in your browser; with `--no-open`, open that address yourself. It stops on Ctrl-C, or by itself a few seconds after the last browser tab
 is closed (reloading the page is fine).
 
 The server only listens on `127.0.0.1`, and only answers the page it opened: the address carries
 a random token, made anew each run, which the page trades for a cookie, and requests from other
 websites open in your browser are refused. So neither other machines, nor other users on yours,
-nor other websites can read the file listing or start a scan. Nothing leaves your machine.
+nor other websites can read the file listing or start a scan. Nothing leaves your machine. (The
+address says `127.0.0.1`, not `localhost`: for that name a browser tries IPv6's `[::1]` first,
+where rsdirstat doesn't listen and another user could.)
 
 ### The treemap
 

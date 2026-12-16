@@ -210,9 +210,12 @@ impl Session {
         })
     }
 
-    /// The address that starts the session in a browser.
+    /// The address that starts the session in a browser. By the IP the server listens on, not as
+    /// `localhost`: a browser tries that name's IPv6 address, `[::1]`, first, and the server doesn't
+    /// listen there. Another user of this machine could, on the same port, and the browser would
+    /// hand them the token.
     fn url(&self) -> String {
-        format!("http://localhost:{}/?token={}", self.port, self.token)
+        format!("http://127.0.0.1:{}/?token={}", self.port, self.token)
     }
 
     /// Whether `token` is this session's, compared in constant time.
@@ -300,9 +303,10 @@ async fn run_server(args: Args) -> Result<()> {
         },
     };
 
-    // Bind loopback only: the UI is always pointed at localhost, and the server exposes full
-    // directory listings plus arbitrary-path scans, so there's no reason to accept connections from
-    // other hosts on the network. Connections from this one need the session's token.
+    // Bind loopback only: the UI is always pointed at 127.0.0.1 (see `Session::url`), and the
+    // server exposes full directory listings plus arbitrary-path scans, so there's no reason to
+    // accept connections from other hosts on the network. Connections from this one need the
+    // session's token.
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     let actual_port = listener.local_addr()?.port();
     let state = Arc::new(AppState::new(phase, scan.into(), Session::new(actual_port)?));
@@ -1113,7 +1117,7 @@ mod tests {
         assert!(session.in_query(&uri(&format!("wait&token={token}"))));
         assert!(!session.in_query(&uri("token=nope")));
         assert!(!session.in_query(&"/".parse().unwrap()));
-        assert!(session.url().ends_with(&format!(":4242/?token={token}")));
+        assert_eq!(session.url(), format!("http://127.0.0.1:4242/?token={token}"));
         let cookie = session.set_cookie();
         let cookie = cookie.to_str().unwrap();
         assert!(cookie.starts_with(&format!("rsdirstat-4242={token};")), "{cookie}");
