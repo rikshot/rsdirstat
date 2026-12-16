@@ -49,7 +49,12 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           components: clippy
+          target: ${{ matrix.os == 'ubuntu-latest' && 'wasm32-unknown-unknown' || '' }}
       - run: cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings
+      # The wasm crate compiles its `app` module, nearly all of the frontend, only for wasm32, so
+      # the host lint above never sees it. That target is the same on every OS: one leg lints it.
+      - if: matrix.os == 'ubuntu-latest'
+        run: cargo clippy --locked -p rsdirstat-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
 
   # Every test, unit and browser, in one instrumented run per OS, so both halves share one build.
   # The browser tests drive the server binary as a subprocess and stop it cleanly (SIGTERM, or
