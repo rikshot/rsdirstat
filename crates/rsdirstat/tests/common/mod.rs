@@ -292,24 +292,52 @@ pub fn wait_for_exit(child: &mut Child, timeout: Duration) -> Option<ExitStatus>
     }
 }
 
+/// The files of the test tree, by their paths from its root, with their sizes: 17.3 MB in all.
+/// Tests that check a total the page shows add it up from here, so the two can't disagree.
+pub const TEST_FILES: &[(&str, u64)] = &[
+    ("src/main.rs", 5_000_000),
+    ("src/lib.rs", 3_000_000),
+    ("src/nested/deep.rs", 1_000_000),
+    ("docs/readme.md", 2_000_000),
+    ("docs/guide.txt", 1_500_000),
+    ("assets/logo.png", 4_000_000),
+    ("assets/style.css", 800_000),
+];
+
+/// The total size of the test tree's files that `keep` keeps, given each one's name (not its path)
+/// and size, as a filter sees them.
+pub fn test_files_size(keep: impl Fn(&str, u64) -> bool) -> u64 {
+    TEST_FILES
+        .iter()
+        .map(|&(path, size)| (path.rsplit('/').next().unwrap(), size))
+        .filter(|&(name, size)| keep(name, size))
+        .map(|(_, size)| size)
+        .sum()
+}
+
+/// The test tree (`TEST_FILES`), in a new temporary folder.
 pub fn create_test_dir() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-
-    std::fs::create_dir(root.join("src")).unwrap();
-    std::fs::create_dir(root.join("src").join("nested")).unwrap();
-    std::fs::create_dir(root.join("docs")).unwrap();
-    std::fs::create_dir(root.join("assets")).unwrap();
-
-    std::fs::write(root.join("src").join("main.rs"), vec![0u8; 5_000_000]).unwrap();
-    std::fs::write(root.join("src").join("lib.rs"), vec![0u8; 3_000_000]).unwrap();
-    std::fs::write(root.join("src").join("nested").join("deep.rs"), vec![0u8; 1_000_000]).unwrap();
-    std::fs::write(root.join("docs").join("readme.md"), vec![0u8; 2_000_000]).unwrap();
-    std::fs::write(root.join("docs").join("guide.txt"), vec![0u8; 1_500_000]).unwrap();
-    std::fs::write(root.join("assets").join("logo.png"), vec![0u8; 4_000_000]).unwrap();
-    std::fs::write(root.join("assets").join("style.css"), vec![0u8; 800_000]).unwrap();
-
+    write_test_tree(dir.path());
     dir
+}
+
+/// The test tree in a folder named `fixture` in a new temporary folder; the folder to scan, and
+/// the guard that removes it. A scan of it shows the same root in the breadcrumb on every run,
+/// where the temporary folder's own name is random, as a screenshot needs.
+pub fn create_named_test_dir() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("fixture");
+    write_test_tree(&root);
+    (dir, root)
+}
+
+fn write_test_tree(root: &Path) {
+    for &(path, size) in TEST_FILES {
+        let path = path.split('/').fold(root.to_path_buf(), |path, part| path.join(part));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, vec![0u8; size as usize]).unwrap();
+    }
 }
 
 /// Launch `browser_name` ("chromium", "firefox" or "webkit"), with no page open.
