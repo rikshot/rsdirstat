@@ -49,8 +49,11 @@ const ATTR_CMN_ERROR: u32 = 0x2000_0000;
 const IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES: libc::c_int = 3;
 const IOPOL_SCOPE_PROCESS: libc::c_int = 0;
 const IOPOL_MATERIALIZE_DATALESS_FILES_OFF: libc::c_int = 1;
+// SAFETY: the declaration is <sys/resource.h>'s `int setiopolicy_np(int, int, int)`. The call
+// takes its arguments by value and touches no memory of the caller's, so it is sound with any
+// arguments: one it doesn't know fails with EINVAL. Hence `safe`.
 unsafe extern "C" {
-    fn setiopolicy_np(iotype: libc::c_int, scope: libc::c_int, policy: libc::c_int) -> libc::c_int;
+    safe fn setiopolicy_np(iotype: libc::c_int, scope: libc::c_int, policy: libc::c_int) -> libc::c_int;
 }
 
 static SCAN_ATTRS: libc::attrlist = libc::attrlist {
@@ -88,13 +91,11 @@ pub fn scan(
     // Provider fetch it from the network, then each folder in it in turn: slow, and a change to what
     // the user keeps synced. With that off, the listing fails with EDEADLK instead, and the folder
     // reads as what it holds on this disk: nothing.
-    if unsafe {
-        setiopolicy_np(
-            IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES,
-            IOPOL_SCOPE_PROCESS,
-            IOPOL_MATERIALIZE_DATALESS_FILES_OFF,
-        )
-    } != 0
+    if setiopolicy_np(
+        IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES,
+        IOPOL_SCOPE_PROCESS,
+        IOPOL_MATERIALIZE_DATALESS_FILES_OFF,
+    ) != 0
     {
         eprintln!("setiopolicy_np failed: {}", std::io::Error::last_os_error());
     }
@@ -270,6 +271,10 @@ fn read_dir(dir: &DirJob<UnixDir>, buffer: &mut [u8], sink: &mut DirSink<'_, Uni
 /// Read the next batch of the entries of the directory `fd` into `buffer`, with `getattrlistbulk`:
 /// how many it holds, 0 at the end of the directory.
 fn read_entries(fd: &OwnedFd, buffer: &mut [u8]) -> std::io::Result<usize> {
+    // SAFETY: `fd` is an open directory. `SCAN_ATTRS` is a valid `attrlist` that lives as long as
+    // the program; the C prototype takes it as a mutable pointer, but the kernel only copies it in,
+    // so nothing writes through the pointer made from a shared static. `buffer` is writable for
+    // `buffer.len()` bytes, the most the kernel writes to it.
     let count = unsafe {
         libc::getattrlistbulk(
             fd.as_raw_fd(),
@@ -354,6 +359,8 @@ fn mount_point_id(dir: &OwnedFd, entry: &ParsedEntry, scope: &Scope) -> io::Resu
 /// or what it leads to if it's a firmlink.
 fn stat_at(dir: &OwnedFd, entry: &ParsedEntry) -> io::Result<libc::stat> {
     let mut stat = libc::stat::default();
+    // SAFETY: `dir` is an open directory, `c_name` a NUL-terminated name in the listing buffer,
+    // which outlives the call, and `stat` a `struct stat` of ours for the call to fill.
     let ok = unsafe {
         libc::fstatat(
             dir.as_raw_fd(),
