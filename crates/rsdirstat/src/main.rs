@@ -363,6 +363,8 @@ async fn run_server(args: Args) -> Result<()> {
         // Outermost, so it covers `require_loopback_host`'s refusals too.
         .layer(axum::middleware::map_response(security_headers));
 
+    // Before the address is printed: whoever reads it may stop the server at once.
+    let stop = StopSignals::listen()?;
     // Once there is a server to show it: a port that can't be had fails the start before any scan.
     if !wait {
         start_scan(&state, None, |phase| matches!(phase, ScanPhase::AwaitingStart { .. }));
@@ -379,7 +381,7 @@ async fn run_server(args: Args) -> Result<()> {
             .ok()
     };
 
-    let server = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal(Arc::clone(&state)));
+    let server = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal(Arc::clone(&state), stop));
     serve_until_stopped(server, state.shutdown.subscribe(), DRAIN_GRACE).await?;
     Ok(())
 }
@@ -497,26 +499,63 @@ fn update_tab(state: &AppState, view: &mut ViewConfig) -> (Option<Bytes>, Option
     (scan_start, Some(wire::ServerMessage::Layout(payload).encode().into()))
 }
 
-async fn shutdown_signal(state: Arc<AppState>) {
-    let mut rx = state.shutdown.subscribe();
+/// The signals that stop the server from a terminal: Ctrl+C, and SIGTERM or, on Windows, Ctrl+Break
+/// (what a console sends a process group to stop it; the tests stop the server this way). Listened
+/// for from before the server prints its address, which is when a script or a test may send one.
+/// Until something listens for a signal, tokio has no handler installed for it, and the signal's
+/// default action ends the process on the spot: no clean shutdown, no cancelled scan, and in the
+/// tests no coverage data. Once listening, a signal that arrives before anything waits for it is
+/// kept for `recv`.
+struct StopSignals {
     #[cfg(unix)]
-    let terminate = async {
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("failed to install SIGTERM handler")
-            .recv()
-            .await;
-    };
-    // What a console sends a process group to stop it; the tests stop the server this way.
+    terminate: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    interrupt: tokio::signal::unix::Signal,
     #[cfg(windows)]
-    let terminate = async {
-        tokio::signal::windows::ctrl_break()
-            .expect("failed to install Ctrl+Break handler")
-            .recv()
-            .await;
-    };
+    ctrl_break: tokio::signal::windows::CtrlBreak,
+    #[cfg(windows)]
+    ctrl_c: tokio::signal::windows::CtrlC,
+}
+
+impl StopSignals {
+    fn listen() -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            Ok(Self {
+                terminate: signal(SignalKind::terminate()).context("can't listen for SIGTERM")?,
+                interrupt: signal(SignalKind::interrupt()).context("can't listen for Ctrl+C")?,
+            })
+        }
+        #[cfg(windows)]
+        {
+            use tokio::signal::windows::{ctrl_break, ctrl_c};
+            Ok(Self {
+                ctrl_break: ctrl_break().context("can't listen for Ctrl+Break")?,
+                ctrl_c: ctrl_c().context("can't listen for Ctrl+C")?,
+            })
+        }
+    }
+
+    /// Wait for one of them.
+    async fn recv(&mut self) {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = self.terminate.recv() => {},
+            _ = self.interrupt.recv() => {},
+        }
+        #[cfg(windows)]
+        tokio::select! {
+            _ = self.ctrl_break.recv() => {},
+            _ = self.ctrl_c.recv() => {},
+        }
+    }
+}
+
+async fn shutdown_signal(state: Arc<AppState>, mut stop: StopSignals) {
+    let mut rx = state.shutdown.subscribe();
     tokio::select! {
-        _ = terminate => {},
-        _ = tokio::signal::ctrl_c() => {},
+        () = stop.recv() => {},
         _ = rx.changed() => {},
     }
     // Signal all WS handlers to close

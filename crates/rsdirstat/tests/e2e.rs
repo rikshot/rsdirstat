@@ -695,6 +695,17 @@ fn server_stops_promptly_mid_scan() {
     );
 }
 
+/// A server stopped as soon as it prints its address exits cleanly too: it listens for the signals
+/// before it says where it listens. Until it does, a signal's default action ends it on the spot.
+#[test]
+fn server_stops_cleanly_right_after_starting() {
+    for _ in 0..5 {
+        let mut server = TestServer::start_picker();
+        let status = server.stop();
+        assert!(status.success(), "the server should exit cleanly: {status}");
+    }
+}
+
 /// A port that can't be had stops the server before it starts, with the address it couldn't listen
 /// on: with `--port`, the user's to fix.
 #[test]
