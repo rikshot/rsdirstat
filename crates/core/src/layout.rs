@@ -1,7 +1,10 @@
+use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
+
 use rsdirstat_protocol::{ColorMode, LayoutRect, MIN_DRAWN_SIDE, RectKind};
 
-use crate::color::{age_hue, hash_id_to_hue};
-use crate::tree::{DirNode, DirTree, FileEntry, FileMatcher, FilterConfig, FilteredTotal, NodeMap};
+use crate::color::{age_hue, extension, hash_id_to_hue, hash_name, hue_for_extension};
+use crate::tree::{DirNode, DirTree, FileEntry, FileMatcher, FilterConfig, FilteredTotal, NodeIdHasher, NodeMap};
 
 const MIN_NEST_PX: f64 = 40.0;
 
@@ -68,6 +71,7 @@ pub fn compute_layout(
         filtered_sizes,
         matcher: config.filter.matcher(),
         config,
+        extension_hues: HashMap::default(),
         out: Vec::new(),
     };
     let canvas = Rect {
@@ -126,6 +130,12 @@ struct LayoutCtx<'a> {
     /// The filter, prepared to check files with.
     matcher: FileMatcher<'a>,
     config: &'a LayoutConfig<'a>,
+    /// The hues of the extensions of the files drawn so far. Most files drawn share a few
+    /// extensions, and looking each one up in `mime_guess`'s table (a binary search, ~100ns) would
+    /// add up over the tens of thousands of files a layout can draw, under the lock on the tree.
+    /// Hashed with FNV-1a (`NodeIdHasher`'s fallback for keys that aren't ids): an extension is a
+    /// few bytes, which SipHash would take longer over.
+    extension_hues: HashMap<&'a str, u16, BuildHasherDefault<NodeIdHasher>>,
     out: Vec<LayoutRect>,
 }
 
@@ -142,13 +152,13 @@ impl<'a> LayoutCtx<'a> {
         }
     }
 
-    fn hue(&self, hue: u16, mtime: i64) -> u16 {
-        if self.config.color_mode == ColorMode::Age {
-            let (min_time, max_time) = self.tree.mtime_range;
-            age_hue(mtime, min_time, max_time)
-        } else {
-            hue
-        }
+    /// The hue Type mode draws the file `name` in (see `color::file_hue`).
+    fn file_hue(&mut self, name: &'a str) -> u16 {
+        let Some(extension) = extension(name) else { return 0 };
+        *self
+            .extension_hues
+            .entry(extension)
+            .or_insert_with(|| hue_for_extension(extension))
     }
 
     /// Lay out `node`'s sub-directories and files inside `rect`, below a header strip of height
@@ -242,6 +252,8 @@ impl<'a> LayoutCtx<'a> {
             };
             let mut nest = None;
             rect.mtime = item.mtime;
+            // Worked out only for rects drawn, and only in the mode that shows it.
+            let by_type = self.config.color_mode != ColorMode::Age;
             let hue = match item.kind {
                 ItemKind::Dir(id, child) => {
                     rect.id = id;
@@ -254,20 +266,23 @@ impl<'a> LayoutCtx<'a> {
                         rect.kind = RectKind::Container;
                         nest = Some((id, child));
                     }
-                    child.hue
+                    by_type.then(|| hash_name(&child.name))
                 }
                 ItemKind::File(file) => {
                     rect.name = file.name.to_string();
                     rect.kind = RectKind::File;
-                    file.hue
+                    by_type.then(|| self.file_hue(&file.name))
                 }
                 ItemKind::Aggregate => {
                     rect.name = "(other files)".to_string();
                     rect.kind = RectKind::OtherFiles;
-                    hash_id_to_hue(node_id)
+                    by_type.then(|| hash_id_to_hue(node_id))
                 }
             };
-            rect.hue = self.hue(hue, item.mtime);
+            rect.hue = hue.unwrap_or_else(|| {
+                let (min_time, max_time) = self.tree.mtime_range;
+                age_hue(item.mtime, min_time, max_time)
+            });
             // From the rect's f32 size, exactly as the client computes it, so the contents start
             // right below the header it draws.
             let header = f64::from(rect.header_height());
@@ -422,6 +437,52 @@ mod tests {
         let rect = |name: &str| rects.iter().find(|rect| rect.name == name).unwrap();
         assert_eq!((rect("old").hue, rect("old").mtime), (0, 1_000), "oldest: red");
         assert_eq!((rect("new").hue, rect("new").mtime), (120, 2_000), "newest: green");
+    }
+
+    /// Type mode draws a file in its extension's hue and a folder block in its name's, the same
+    /// whether a layout looks the extension up or finds it already looked up.
+    #[test]
+    fn type_colours_files_by_extension_and_folders_by_name() {
+        let mut tree = DirTree::new();
+        tree.add_dir(
+            1,
+            0,
+            "root",
+            &[
+                ("a.mp4", 9_000, 0),
+                ("another.mp4", 8_500, 0),
+                ("b.MP4", 8_000, 0),
+                ("c.rs", 7_000, 0),
+                ("d.png", 6_000, 0),
+                ("e.ttf", 5_000, 0),
+                ("f.flac", 4_000, 0),
+                ("g.exe", 3_500, 0),
+                ("README", 3_000, 0),
+                ("h.0123456789a", 2_500, 0),
+            ],
+        );
+        tree.add_dir(2, 1, "hello", &[("x", 2_000, 0)]);
+        let config = LayoutConfig {
+            max_depth: 1,
+            ..default_config()
+        };
+        let rects = layout(&tree, 1, 800.0, 600.0, &config);
+        let hue = |name: &str| rects.iter().find(|rect| rect.name == name).unwrap().hue;
+        for (name, expected) in [
+            ("a.mp4", 220),
+            ("another.mp4", 220),
+            ("b.MP4", 220),
+            ("c.rs", 55),
+            ("d.png", 130),
+            ("e.ttf", 310),
+            ("f.flac", 280),
+            ("g.exe", 5),
+            ("README", 0),
+            ("h.0123456789a", 0),
+            ("hello", 322),
+        ] {
+            assert_eq!(hue(name), expected, "{name}");
+        }
     }
 
     /// Two folders, each with one big file and many tiny ones (folded into "(other files)"), the

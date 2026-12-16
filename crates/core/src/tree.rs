@@ -4,13 +4,14 @@ use std::path::PathBuf;
 
 use rsdirstat_protocol::BreadcrumbEntry;
 
-use crate::color::{hash_name, hue_for_extension};
 use crate::scan::{ScanEvent, ScanOutcome, ScannedFile};
 
+/// A file of non-zero size in a directory. Its colour isn't kept: there are millions of files, and
+/// a hue would take each from 32 bytes to 40, worked out under the server's lock on the tree as
+/// each directory arrived; the layout works it out for the few it draws instead.
 pub struct FileEntry {
     pub name: Box<str>,
     pub size: u64,
-    pub hue: u16,
     pub mtime: i64,
 }
 
@@ -50,7 +51,6 @@ pub struct DirNode {
     pub size: u64,
     pub children: Vec<u64>,
     pub files: Vec<FileEntry>,
-    pub hue: u16,
     /// Newest modification time (Unix seconds) of this directory's own files; 0 with none.
     pub direct_mtime: i64,
     /// Newest modification time of anything under this directory, which Age mode colours it by: a
@@ -167,7 +167,6 @@ pub struct DirTree {
     /// runs, and after one that left something out (a stall, a read that failed) or never reported how
     /// it ended.
     pub complete: bool,
-    hue_cache: HashMap<Box<str>, u16>,
 }
 
 impl Default for DirTree {
@@ -186,7 +185,6 @@ impl DirTree {
             scans: 0,
             changes: 0,
             complete: false,
-            hue_cache: HashMap::new(),
         }
     }
 
@@ -230,8 +228,6 @@ impl DirTree {
     /// (which `ScanDone` runs), for a caller with no use for them before then.
     pub fn insert_dir_deferred(&mut self, id: u64, parent: u64, name: impl Into<Box<str>>, size: u64, mtime: i64) {
         let name = name.into();
-        let hue = hash_name(&name);
-
         if parent == 0 {
             if self.root_id.is_none() {
                 self.root_id = Some(id);
@@ -249,7 +245,6 @@ impl DirTree {
         node.name = name;
         node.direct_size = size;
         node.direct_mtime = mtime;
-        node.hue = hue;
     }
 
     /// A directory's scanned files, added with one lookup of its node.
@@ -262,7 +257,6 @@ impl DirTree {
             .map(|file| {
                 self.update_mtime_range(file.mtime);
                 FileEntry {
-                    hue: self.cached_extension_hue(&file.name),
                     name: file.name.into_boxed_str(),
                     size: file.size,
                     mtime: file.mtime,
@@ -282,19 +276,6 @@ impl DirTree {
             self.mtime_range.0 = self.mtime_range.0.min(mtime);
             self.mtime_range.1 = self.mtime_range.1.max(mtime);
         }
-    }
-
-    fn cached_extension_hue(&mut self, name: &str) -> u16 {
-        let extension = match name.rsplit_once('.') {
-            Some((_, e)) if !e.is_empty() && e.len() <= 10 => e,
-            _ => return 0,
-        };
-        if let Some(&cached) = self.hue_cache.get(extension) {
-            return cached;
-        }
-        let hue = hue_for_extension(extension);
-        self.hue_cache.insert(extension.into(), hue);
-        hue
     }
 
     /// Add `size` to the size of `node_id` and of every directory above it, bring their newest
@@ -609,6 +590,13 @@ mod tests {
         assert_eq!(tree.nodes[&2].direct_size, 7);
         assert_eq!(tree.nodes[&1].size, 22, "a subdirectory's size reaches its parent");
         assert_eq!(tree.mtime_range, (1, 5));
+    }
+
+    /// A file takes no more than its name, size and mtime: the tree holds millions.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_file_entry_is_32_bytes() {
+        assert_eq!(std::mem::size_of::<FileEntry>(), 32);
     }
 
     #[test]
