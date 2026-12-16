@@ -166,6 +166,8 @@ fn usage(path: &str) -> Option<(u64, u64)> {
         return None;
     }
     let mut stat = libc::statvfs::default();
+    // SAFETY: `c_path` is NUL-terminated and outlives the call, and `stat` is a `struct statvfs` of
+    // ours for the call to fill.
     if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
         return None;
     }

@@ -57,7 +57,13 @@ fn is_automount_point(sx: &Statx) -> bool {
 /// `statx` the entry `name` of `dirfd`, from cached attributes where the filesystem keeps them.
 /// Through the raw syscall, which unlike glibc's wrapper needs no glibc 2.28.
 fn statx(dirfd: i32, name: &CStr, flags: libc::c_int, mask: u32) -> std::io::Result<Statx> {
+    // SAFETY: `struct statx` is integers, `statx_timestamp`s of integers, and padding arrays of
+    // integers, for all of which all zeroes is a valid value.
     let mut buf: Statx = unsafe { std::mem::zeroed() };
+    // SAFETY: statx(2) takes `(int dirfd, const char *pathname, int flags, unsigned int mask, struct
+    // statx *statxbuf)`, and each argument passes through `syscall` as that type: `name` is
+    // NUL-terminated and outlives the call, and `buf` is a `struct statx` of ours, which the kernel
+    // fills and writes no more than the size of.
     let ret = unsafe {
         libc::syscall(
             libc::SYS_statx,
@@ -192,13 +198,19 @@ fn read_dir(
     let stat_failed = |sink: &DirSink<'_, UnixDir>, name: &CStr, error: std::io::Error| {
         sink.entry_failed(&error, format_args!("statx {}", name.to_string_lossy()));
     };
+    // getdents64 takes the size as an unsigned int.
+    let size = libc::c_uint::try_from(buffer.len()).unwrap_or(libc::c_uint::MAX);
     loop {
+        // SAFETY: getdents64(2) takes `(unsigned int fd, struct linux_dirent64 *dirp, unsigned int
+        // count)`, and each argument passes through `syscall` as that type: `dir_fd` is the open
+        // directory's (and not negative), and the kernel writes at most `size` bytes to `buffer`,
+        // which holds at least that many.
         let nread = unsafe {
             libc::syscall(
                 libc::SYS_getdents64,
                 dir_fd,
                 buffer.as_mut_ptr() as *mut libc::c_void,
-                buffer.len(),
+                size,
             )
         };
         let nread = match usize::try_from(nread) {
