@@ -55,6 +55,11 @@ jobs:
       # the host lint above never sees it. That target is the same on every OS: one leg lints it.
       - if: matrix.os == 'ubuntu-latest'
         run: cargo clippy --locked -p rsdirstat-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
+      # The API docs, with rustdoc's warnings denied, so a broken or private intra-doc link fails
+      # CI. On every OS, as each documents its own scanner crate.
+      - run: cargo doc --locked --workspace --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
 
   # Every test, unit and browser, in one instrumented run per OS, so both halves share one build.
   # The browser tests drive the server binary as a subprocess and stop it cleanly (SIGTERM, or
