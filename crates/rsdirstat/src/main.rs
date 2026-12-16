@@ -190,6 +190,14 @@ impl AppState {
 /// Listening on loopback keeps other machines out, and the checks of `Host`, `Origin` and
 /// `Sec-Fetch-Site` other websites, but neither stops another user of this machine, or another
 /// program, from connecting to the port.
+///
+/// A cookie isn't kept to its port: browsers send a host's cookies to every port on it, and count a
+/// page on another port of the same host as the same site, which `SameSite` lets through. So a page
+/// another server on 127.0.0.1 serves, another user's even, sends this session's cookie along with
+/// whatever it asks of this server, and that server is sent the cookie too whenever the browser asks
+/// it for anything. The API therefore wants its requests from this server's own origin, port and all
+/// (`is_own_origin`), and `Sec-Fetch-Site: same-origin`, not merely same-site. What the cookie can't
+/// do is keep the token from another local server the user browses to.
 struct Session {
     port: u16,
     token: String,
@@ -237,6 +245,23 @@ impl Session {
             .flat_map(|value| value.split(';'))
             .filter_map(|cookie| cookie.trim().split_once('='))
             .any(|(name, value)| name == self.cookie && self.is_token(value))
+    }
+
+    /// Whether `origin`, an `Origin` header's value, is this server's own: `http://`, a name of
+    /// loopback the page could be open at (`127.0.0.1` as `url` says, or `localhost` or `[::1]` if
+    /// the user typed it), and this server's port. A page on another port is another server's, even
+    /// on 127.0.0.1. Compared exactly, as browsers write origins (lowercase, without a path).
+    fn is_own_origin(&self, origin: &str) -> bool {
+        let Some(authority) = origin.strip_prefix("http://") else {
+            return false;
+        };
+        let port = self.port.to_string();
+        ["127.0.0.1", "localhost", "[::1]"].iter().any(|host| {
+            authority.strip_prefix(host).is_some_and(|rest| {
+                // An origin leaves out its scheme's default port.
+                rest.strip_prefix(':') == Some(port.as_str()) || (rest.is_empty() && self.port == 80)
+            })
+        })
     }
 
     /// Whether `uri` carries the session's token, as the address that starts the session does.
@@ -321,7 +346,10 @@ async fn run_server(args: Args) -> Result<()> {
         .route("/volumes", get(volumes_handler))
         // The API only, not the page the fallback serves, which is opened from wherever the user
         // opens it.
-        .route_layer(axum::middleware::from_fn(require_own_page))
+        .route_layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&state),
+            require_own_page,
+        ))
         .fallback(static_handler)
         .layer(axum::middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -779,9 +807,13 @@ async fn require_session(
 /// Refuse an API request from another site's page, which could otherwise drive the server from the
 /// user's own browser: connect to ws://127.0.0.1, or start a scan. Such a page's requests don't
 /// carry the session's cookie (`SameSite=Strict`) either; this holds for a browser that would send
-/// it.
-async fn require_own_page(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    if !api_request_allowed(request.headers()) {
+/// it, and for a page on another port of this host, whose requests do carry it (see `Session`).
+async fn require_own_page(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if !api_request_allowed(request.headers(), &state.session) {
         return (StatusCode::FORBIDDEN, "request refused: not from this app's own page").into_response();
     }
     next.run(request).await
@@ -790,20 +822,15 @@ async fn require_own_page(request: axum::extract::Request, next: axum::middlewar
 /// Whether a request to an API endpoint (`/ws`, `/start`, `/volumes`) comes from this app's own
 /// page, a URL the user typed, or a non-browser client. Browsers label every request with
 /// `Sec-Fetch-Site`, so a page on another site can't reach these even where CORS wouldn't stop it
-/// (an `<img src=…/start>` carries no `Origin`); an `Origin`, when sent, must be loopback too.
-fn api_request_allowed(headers: &HeaderMap) -> bool {
+/// (an `<img src=…/start>` carries no `Origin`); an `Origin`, when sent, must be this server's.
+fn api_request_allowed(headers: &HeaderMap, session: &Session) -> bool {
     let origin_ok = headers
         .get(header::ORIGIN)
-        .is_none_or(|origin| origin.to_str().is_ok_and(origin_is_loopback));
+        .is_none_or(|origin| origin.to_str().is_ok_and(|origin| session.is_own_origin(origin)));
     let site_ok = headers
         .get("sec-fetch-site")
         .is_none_or(|site| matches!(site.as_bytes(), b"same-origin" | b"none"));
     origin_ok && site_ok
-}
-
-fn origin_is_loopback(origin: &str) -> bool {
-    let rest = origin.split_once("://").map_or(origin, |(_, r)| r);
-    authority_is_loopback(rest.split(['/', '?', '#']).next().unwrap_or(""))
 }
 
 /// Whether `authority` (`host[:port]`, as in a `Host` header or an origin) names this machine:
@@ -1337,18 +1364,44 @@ mod tests {
         }
     }
 
+    /// The page's own origin passes, under any name of loopback it could be open at, and on this
+    /// server's port only.
     #[test]
-    fn loopback_origins_are_allowed() {
-        for origin in [
-            "http://localhost:8080",
-            "http://LOCALHOST",
-            "http://127.0.0.1:3000",
-            "http://127.1.2.3",
-            "http://[::1]:8080",
-            "http://[::ffff:127.0.0.1]",
-        ] {
-            assert!(origin_is_loopback(origin), "{origin} should be allowed");
+    fn only_this_servers_own_origin_is_allowed() {
+        let session = session();
+        for origin in ["http://127.0.0.1:4242", "http://localhost:4242", "http://[::1]:4242"] {
+            assert!(session.is_own_origin(origin), "{origin} should be allowed");
         }
+        for origin in [
+            // Another server's page, on this machine.
+            "http://127.0.0.1:4243",
+            "http://localhost:8080",
+            "http://[::1]:42420",
+            "http://127.0.0.1:424",
+            "http://127.0.0.1",
+            "http://127.1.2.3:4242",
+            "http://[::ffff:7f00:1]:4242",
+            // Not loopback at all.
+            "http://127.0.0.1.attacker.example:4242",
+            "http://127.0.0.1:4242.attacker.example",
+            "http://localhost.attacker.example:4242",
+            "http://example.com",
+            "http://192.168.1.10:4242",
+            "http://[::2]:4242",
+            // Not as a browser writes an origin.
+            "https://127.0.0.1:4242",
+            "http://127.0.0.1:4242/",
+            "127.0.0.1:4242",
+            "null",
+            "",
+        ] {
+            assert!(!session.is_own_origin(origin), "{origin} should be refused");
+        }
+        // An origin leaves out the default port.
+        let on_80 = Session::new(80).unwrap();
+        assert!(on_80.is_own_origin("http://127.0.0.1"));
+        assert!(on_80.is_own_origin("http://localhost:80"));
+        assert!(!on_80.is_own_origin("http://127.0.0.1:8080"));
     }
 
     #[test]
@@ -1376,33 +1429,17 @@ mod tests {
             }
             headers
         };
-        assert!(
-            api_request_allowed(&headers(&[])),
-            "non-browser clients send neither header"
-        );
-        assert!(api_request_allowed(&headers(&[
+        let session = session();
+        let allowed = |pairs| api_request_allowed(&headers(pairs), &session);
+        assert!(allowed(&[]), "non-browser clients send neither header");
+        assert!(allowed(&[
             ("sec-fetch-site", "same-origin"),
-            ("origin", "http://localhost:8080"),
-        ])));
-        assert!(api_request_allowed(&headers(&[("sec-fetch-site", "none")])));
-        assert!(!api_request_allowed(&headers(&[("sec-fetch-site", "cross-site")])));
-        assert!(!api_request_allowed(&headers(&[("sec-fetch-site", "same-site")])));
-        assert!(!api_request_allowed(&headers(&[("origin", "http://attacker.example")])));
-    }
-
-    #[test]
-    fn non_loopback_origins_are_rejected() {
-        for origin in [
-            "http://127.0.0.1.attacker.example",
-            "http://127.0.0.1.attacker.example:8080",
-            "https://localhost.attacker.example",
-            "http://example.com",
-            "http://192.168.1.10:8080",
-            "http://[::2]",
-            "null",
-            "",
-        ] {
-            assert!(!origin_is_loopback(origin), "{origin} should be rejected");
-        }
+            ("origin", "http://127.0.0.1:4242"),
+        ]));
+        assert!(allowed(&[("sec-fetch-site", "none")]));
+        assert!(!allowed(&[("sec-fetch-site", "cross-site")]));
+        assert!(!allowed(&[("sec-fetch-site", "same-site")]));
+        assert!(!allowed(&[("origin", "http://attacker.example")]));
+        assert!(!allowed(&[("origin", "http://127.0.0.1:4243")]), "another port");
     }
 }

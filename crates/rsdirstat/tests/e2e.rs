@@ -871,10 +871,12 @@ fn server_refuses_requests_without_the_session() {
 
 /// The API endpoints are only for the app's own page. A page on another site can make a browser
 /// send them a request (an `<img src=…/start>` carries no `Origin`), but the browser labels it
-/// cross-site.
+/// cross-site. A page on another port of this machine is another server's, though its requests carry
+/// the session's cookie (browsers send a host's cookies to all its ports).
 #[test]
 fn server_refuses_cross_site_api_requests() {
     let server = TestServer::start_picker();
+    let own_origin = format!("http://127.0.0.1:{}", server.port());
     for site in ["same-origin", "none"] {
         assert_eq!(
             http_status(&server, "/volumes", None, &[("Sec-Fetch-Site", site)]),
@@ -882,6 +884,17 @@ fn server_refuses_cross_site_api_requests() {
             "{site}"
         );
     }
+    assert_eq!(
+        http_status(&server, "/volumes", None, &[("Origin", &own_origin)]),
+        200,
+        "{own_origin}"
+    );
+    let other_port = server.port().wrapping_add(1).max(1);
+    let other_origins = [
+        "http://attacker.example".to_string(),
+        format!("http://127.0.0.1:{other_port}"),
+        format!("http://localhost:{other_port}"),
+    ];
     for path in ["/start", "/volumes"] {
         for site in ["cross-site", "same-site"] {
             assert_eq!(
@@ -890,12 +903,13 @@ fn server_refuses_cross_site_api_requests() {
                 "{path} {site}"
             );
         }
-        let origin = [("Origin", "http://attacker.example")];
-        assert_eq!(
-            http_status(&server, path, None, &origin),
-            403,
-            "{path} from another origin"
-        );
+        for origin in &other_origins {
+            assert_eq!(
+                http_status(&server, path, None, &[("Origin", origin)]),
+                403,
+                "{path} from {origin}"
+            );
+        }
     }
 }
 
