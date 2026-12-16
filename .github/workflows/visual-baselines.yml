@@ -16,6 +16,8 @@ env:
 jobs:
   record:
     strategy:
+      # Record every OS's baselines even if one fails, so a rerun needs only the failed leg.
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest

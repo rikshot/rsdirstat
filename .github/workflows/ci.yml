@@ -22,6 +22,10 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  # fmt is the only gate, being quick and the commonest slip. Every other job needs only it, so all
+  # of them run in parallel: when they needed lint, every leg waited on all three OSes' lint, and
+  # one macOS lint queued for 20 minutes held up all nine. No matrix fails fast either: a failure
+  # on one OS says nothing about the others, and cancelling them would hide their own results.
   fmt:
     runs-on: ubuntu-latest
     steps:
@@ -36,6 +40,7 @@ jobs:
   lint:
     needs: fmt
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
@@ -51,8 +56,9 @@ jobs:
   # Ctrl+Break on Windows), so its coverage is written on every OS too. Each OS runner covers its own
   # native scanner, unit tests included; Codecov merges the three uploads (keyed by flag).
   test:
-    needs: lint
+    needs: fmt
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
@@ -109,8 +115,9 @@ jobs:
   # `build-warnings: ""` drops the action's default `CARGO_BUILD_WARNINGS=deny` so a warning
   # under an older rustc can't fail the check (cargo 1.89 predates `build.warnings` anyway).
   msrv:
-    needs: lint
+    needs: fmt
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
@@ -123,8 +130,9 @@ jobs:
       - run: cargo check --locked
 
   build:
-    needs: lint
+    needs: fmt
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
