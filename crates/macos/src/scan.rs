@@ -89,11 +89,16 @@ pub fn scan(
         eprintln!("setiopolicy_np failed: {}", std::io::Error::last_os_error());
     }
     let path = std::fs::canonicalize(root).with_context(|| format!("can't scan {}", root.display()))?;
-    let meta = std::fs::metadata(&path).with_context(|| format!("can't stat {}", path.display()))?;
-    let fd = open_root(&path).with_context(|| format!("can't open {}", path.display()))?;
+    let root = std::fs::File::from(open_root(&path).with_context(|| format!("can't open {}", path.display()))?);
+    // The root's identity from the directory opened (`fstat`), not from its path: a path replaced
+    // between a `stat` and the `open` would give the scan another directory's device, and every
+    // entry of the one it reads would then be on "another filesystem".
+    let meta = root
+        .metadata()
+        .with_context(|| format!("can't stat {}", path.display()))?;
     let root_dev = meta.dev() as i32;
     let id = mac_node_id(root_dev, meta.ino());
-    let root = UnixDir::Root(Arc::new(fd));
+    let root = UnixDir::Root(Arc::new(OwnedFd::from(root)));
     let threads = options
         .threads
         .map_or_else(|| cpu_count().min(MAX_THREADS), NonZeroUsize::get);
