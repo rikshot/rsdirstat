@@ -394,11 +394,11 @@ fn read_dir(
                 opened = handle;
                 (&opened, volume)
             }
-            // As `list_failed` takes it: one the walk may not open is left out, as it always was;
-            // an error the scan doesn't expect is reported. One deleted since it was listed is
-            // sent as an empty folder, as the sink has no way to leave it out for that.
+            // Left out as it would have been had it been opened when it was listed: quietly if the
+            // walk may not open it or it has gone since, reported if the error isn't one the scan
+            // expects.
             Err(error) => {
-                sink.list_failed(&error, "opening it");
+                sink.open_failed(&error, "can't open it");
                 return;
             }
         },

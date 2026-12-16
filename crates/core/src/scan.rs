@@ -206,8 +206,7 @@ impl DirJob<UnixDir> {
             // `OwnedFd` is its only owner and the only one to close it.
             return Some(Arc::new(unsafe { OwnedFd::from_raw_fd(fd) }));
         }
-        sink.entry_failed(&std::io::Error::last_os_error(), "can't open it");
-        sink.left_out = true;
+        sink.open_failed(&std::io::Error::last_os_error(), "can't open it");
         None
     }
 }
@@ -686,6 +685,16 @@ impl<H> DirSink<'_, H> {
         if !is_left_out_quietly(error) {
             self.report(error, what);
         }
+    }
+
+    /// Report that the directory being read couldn't be opened, with `error`, where its platform
+    /// opens it only once a worker takes it rather than when it was found: it is left out of the
+    /// tree, as [`entry_failed`](Self::entry_failed) leaves out an entry that couldn't be opened
+    /// when it was listed, and reported or not the same way. One deleted since it was listed is
+    /// left out quietly instead of shown as an empty folder.
+    pub fn open_failed(&mut self, error: &io::Error, what: impl Display) {
+        self.entry_failed(error, what);
+        self.left_out = true;
     }
 
     /// Report that listing the directory, by `what`, failed with `error`: the listing ends there.
