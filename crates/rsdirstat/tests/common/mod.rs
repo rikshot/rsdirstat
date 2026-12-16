@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime};
 
 use futures_util::FutureExt;
@@ -141,16 +141,16 @@ impl TestServer {
         );
         let mut child = command.spawn().expect("failed to start rsdirstat");
 
+        // Every line the server writes goes on to the test's own stderr, which nextest shows when
+        // the test fails: a scan error, a panic or a missing frontend bundle is often the reason.
+        // The lines also come here, for the address, and for the failure message of a server that
+        // never prints one. Once the address is found nobody receives them, and the sends fail.
         let stderr = child.stderr.take().unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-
+        let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let mut sent = false;
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                if !sent && let Some(u) = line.strip_prefix("Listening on ") {
-                    let _ = tx.send(u.to_string());
-                    sent = true;
-                }
+                eprintln!("[server] {line}");
+                let _ = tx.send(line);
             }
         });
 
@@ -160,10 +160,33 @@ impl TestServer {
             child,
             url: String::new(),
         };
-        server.url = rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("server did not print its URL within 10s");
-        server
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut before = Vec::new();
+        loop {
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(line) => match line.strip_prefix("Listening on ") {
+                    Some(url) => {
+                        server.url = url.to_string();
+                        return server;
+                    }
+                    None => before.push(line),
+                },
+                Err(RecvTimeoutError::Timeout) => panic!(
+                    "the server did not print its URL within 10s; it wrote:\n{}",
+                    before.join("\n")
+                ),
+                // Its stderr closed: the server has exited, or is about to.
+                Err(RecvTimeoutError::Disconnected) => {
+                    let status = server
+                        .wait_for_exit(Duration::from_secs(1))
+                        .map_or_else(|| "still running".to_string(), |status| status.to_string());
+                    panic!(
+                        "the server closed its stderr ({status}) without printing its URL; it wrote:\n{}",
+                        before.join("\n")
+                    );
+                }
+            }
+        }
     }
 
     /// `host:port`, as a `Host` header names the server.
