@@ -44,15 +44,21 @@ pub(super) fn is_hidden(element: &Element) -> bool {
     element.class_list().contains("hidden")
 }
 
+/// Report to the console an error that ended a handler early. The browser that called the handler
+/// has no one to give it to, and dropped, it would leave the page half-updated without a trace.
+pub(super) fn log_error(result: Result<(), JsValue>) {
+    if let Err(error) = result {
+        web_sys::console::error_1(&error);
+    }
+}
+
 /// A callback for the browser that forwards each call to `handler` on the app. It captures nothing
 /// but `handler`, so one can be made once and handed over any number of times.
 pub(super) fn app_callback<E: FromWasmAbi + 'static>(
     handler: fn(&mut TreemapApp, E) -> Result<(), JsValue>,
 ) -> Closure<dyn FnMut(E)> {
     Closure::new(move |event: E| {
-        with_app(|app| {
-            let _ = handler(&mut app.borrow_mut(), event);
-        });
+        with_app(|app| log_error(handler(&mut app.borrow_mut(), event)));
     })
 }
 

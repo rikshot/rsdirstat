@@ -30,5 +30,11 @@ pub fn run_browser_tests_js() -> Result<JsValue, JsValue> {
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen(start)]
 pub fn start() -> Result<(), JsValue> {
+    // A panic in WebAssembly reaches the console only as "RuntimeError: unreachable", without its
+    // message or where it happened. It also leaves the app borrowed, so every event after it panics
+    // too and the page stops answering: the first message is the one that says why.
+    std::panic::set_hook(Box::new(|info| {
+        web_sys::console::error_1(&info.to_string().into());
+    }));
     app::start_browser_app()
 }

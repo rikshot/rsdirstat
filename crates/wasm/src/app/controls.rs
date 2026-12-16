@@ -1,4 +1,4 @@
-use super::dom::{delegated_attribute, listen, set_hidden, with_app};
+use super::dom::{delegated_attribute, listen, log_error, set_hidden, with_app};
 use super::network::fetch_volumes;
 use super::*;
 
@@ -184,9 +184,7 @@ impl TreemapApp {
         self.set_picker_message("Loading volumes...");
         spawn_local(async move {
             let result = fetch_volumes().await;
-            with_app(|app| {
-                let _ = app.borrow_mut().apply_volume_result(result);
-            });
+            with_app(|app| log_error(app.borrow_mut().apply_volume_result(result)));
         });
         Ok(())
     }
@@ -198,6 +196,7 @@ impl TreemapApp {
             .set_inner_html(&format!(r#"<div class="picker-loading">{message}</div>"#));
     }
 
+    /// The volume cards, or what went wrong; a failure to fetch them is passed on, for the console.
     pub(super) fn apply_volume_result(&mut self, result: Result<Vec<VolumeInfo>, JsValue>) -> Result<(), JsValue> {
         let message = match result {
             Ok(volumes) if !volumes.is_empty() => {
@@ -210,7 +209,10 @@ impl TreemapApp {
                 return Ok(());
             }
             Ok(_) => "No volumes found",
-            Err(_) => "Failed to load volumes",
+            Err(error) => {
+                self.set_picker_message("Failed to load volumes");
+                return Err(error);
+            }
         };
         self.set_picker_message(message);
         Ok(())
