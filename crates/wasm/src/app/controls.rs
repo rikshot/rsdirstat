@@ -219,7 +219,7 @@ impl TreemapApp {
     }
 
     pub(super) fn load_volumes(&mut self) -> Result<(), JsValue> {
-        self.set_picker_message("Loading volumes...");
+        self.set_picker_message("Loading volumes...")?;
         spawn_local(async move {
             let result = fetch_volumes().await;
             with_app(|app| log_error(app.borrow_mut().apply_volume_result(result)));
@@ -227,18 +227,19 @@ impl TreemapApp {
         Ok(())
     }
 
-    /// Fill the picker grid with just `message`.
-    fn set_picker_message(&self, message: &str) {
-        self.chrome
-            .picker_grid
-            .set_inner_html(&format!(r#"<div class="picker-loading">{message}</div>"#));
+    /// Fill the picker grid with just `message`, announced as the picker's status.
+    fn set_picker_message(&self, message: &str) -> Result<(), JsValue> {
+        let grid = &self.chrome.picker_grid;
+        grid.set_text_content(None);
+        self.append_div(grid, "picker-loading", message)?
+            .set_attribute("role", "status")
     }
 
     /// The volume cards, or what went wrong; a failure to fetch them is passed on, for the console.
     pub(super) fn apply_volume_result(&mut self, result: Result<Vec<VolumeInfo>, JsValue>) -> Result<(), JsValue> {
         let message = match result {
             Ok(volumes) if !volumes.is_empty() => {
-                self.chrome.picker_grid.set_inner_html("");
+                self.chrome.picker_grid.set_text_content(None);
                 for volume in volumes {
                     self.chrome
                         .picker_grid
@@ -248,12 +249,11 @@ impl TreemapApp {
             }
             Ok(_) => "No volumes found",
             Err(error) => {
-                self.set_picker_message("Failed to load volumes");
+                self.set_picker_message("Failed to load volumes")?;
                 return Err(error);
             }
         };
-        self.set_picker_message(message);
-        Ok(())
+        self.set_picker_message(message)
     }
 
     /// A new `<div>` of class `class` holding `text`, at the end of `parent`.

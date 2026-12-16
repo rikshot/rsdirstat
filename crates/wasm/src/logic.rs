@@ -259,15 +259,14 @@ pub(crate) fn build_hover_state(
     hovered_index: usize,
 ) -> HoverState {
     let hovered_rect = &rects[hovered_index];
-    let mut current_parent = hovered_rect.parent_id;
-    let mut hovered_ancestor_indices = Vec::new();
-    while let Some(index) = id_to_index.get(&current_parent).copied() {
-        let rect = &rects[index];
-        if rect.kind.is_container() {
-            hovered_ancestor_indices.push(index);
-        }
-        current_parent = rect.parent_id;
-    }
+    let parent_index = |rect: &RenderRect| id_to_index.get(&rect.parent_id).copied();
+    // No more steps than there are rects: a well-formed layout's parents end at its root, but a
+    // malformed one's could go round in a circle, and the page would hang on the first hover.
+    let hovered_ancestor_indices: Vec<usize> =
+        std::iter::successors(parent_index(hovered_rect), |&index| parent_index(&rects[index]))
+            .take(rects.len())
+            .filter(|&index| rects[index].kind.is_container())
+            .collect();
 
     let mut parts: Vec<&str> = Vec::with_capacity(breadcrumb.len() + hovered_ancestor_indices.len() + 1);
     parts.extend(breadcrumb.iter().map(|entry| entry.name.as_str()));
@@ -548,6 +547,18 @@ mod tests {
         assert_eq!(hover.hovered_index, 2);
         assert_eq!(hover.hovered_ancestor_indices, vec![1, 0]);
         assert_eq!(hover.path_text, "/tmp/src/nested/main.rs");
+    }
+
+    /// A hovered rect's ancestors are found by walking up its parents, which a malformed layout
+    /// could make go round in a circle: the walk stops anyway.
+    #[test]
+    fn build_hover_state_survives_a_cycle_of_parents() {
+        let rects = [
+            rect(1, 2, 0.0, 0.0, 100.0, 100.0, "a"),
+            rect(2, 1, 0.0, 0.0, 50.0, 50.0, "b"),
+        ];
+        let hover = build_hover_state(&rects, &build_rect_index(&rects), &[], '/', 1);
+        assert_eq!(hover.hovered_ancestor_indices.len(), rects.len());
     }
 
     /// The boxes of the frame `progress` of the way through `plan`.
