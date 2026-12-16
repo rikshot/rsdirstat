@@ -120,7 +120,7 @@ fn main() -> Result<ExitCode> {
                 .map(|&(id, size)| (tree.full_path(id).unwrap_or_default(), size)),
         )?;
     }
-    Ok(if tree.complete {
+    Ok(if tree.is_complete() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
