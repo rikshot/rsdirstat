@@ -229,10 +229,8 @@ fn path_ending(parts: &[&str]) -> String {
 }
 
 async fn canvas_height(page: &playwright_rs::Page) -> f64 {
-    page.evaluate_value("() => document.querySelector('#treemap').clientHeight")
+    page.evaluate("() => document.querySelector('#treemap').clientHeight", ())
         .await
-        .unwrap()
-        .parse()
         .unwrap()
 }
 
@@ -363,14 +361,20 @@ async fn rescan_button_works(page: &playwright_rs::Page) {
 
 /// The frontend's own checks of its logic and codec, run as WebAssembly in the browser.
 async fn wasm_self_checks(page: &playwright_rs::Page) {
-    let result = page
-        .evaluate_value(
-            "() => { const r = window.wasmBindings.runBrowserTests(); return r.failed === 0 ? `PASS ${r.total}` : `FAIL ${r.failed}/${r.total}: ${r.failures.join('; ')}`; }",
+    let (total, failures): (u32, Vec<String>) = page
+        .evaluate(
+            "() => { const r = window.wasmBindings.runBrowserTests(); return [r.total, r.failures]; }",
+            (),
         )
         .await
         .unwrap();
-
-    assert!(result.starts_with("PASS"), "wasm self-checks failed: {result}");
+    assert!(total > 0, "the frontend ran no self-checks");
+    assert!(
+        failures.is_empty(),
+        "{} of the frontend's {total} self-checks failed: {}",
+        failures.len(),
+        failures.join("; ")
+    );
 }
 
 /// A case of the cross-browser suite: `run` on the page of a finished scan of `fixture()`.

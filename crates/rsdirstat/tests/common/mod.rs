@@ -377,12 +377,14 @@ document.addEventListener('securitypolicyviolation', e => {
 /// refuses.
 pub async fn assert_no_csp_violations(page: &playwright_rs::Page) {
     let blocked = page
-        .evaluate_value("() => window.cspViolations?.join('; ') ?? 'no recorder on the page'")
+        .evaluate::<Option<Vec<String>>>("() => window.cspViolations ?? null", ())
         .await
-        .unwrap();
+        .unwrap()
+        .expect("no CSP violation recorder on the page: open it with `new_page`");
     assert!(
         blocked.is_empty(),
-        "the page's Content-Security-Policy blocked: {blocked}"
+        "the page's Content-Security-Policy blocked: {}",
+        blocked.join("; ")
     );
 }
 
@@ -429,11 +431,12 @@ pub async fn wait_for_scan_done(page: &playwright_rs::Page) {
 /// Read it before an action that should produce a new layout, then pass it to
 /// [`wait_for_layout_after`].
 pub async fn layout_seq(page: &playwright_rs::Page) -> u64 {
-    page.evaluate_value("() => Number(document.querySelector('#treemap')?.dataset.layoutSeq ?? 0)")
-        .await
-        .unwrap()
-        .parse()
-        .unwrap()
+    page.evaluate(
+        "() => Number(document.querySelector('#treemap')?.dataset.layoutSeq ?? 0)",
+        (),
+    )
+    .await
+    .unwrap()
 }
 
 /// Wait until the page has received a layout newer than `after`, the scan is done, and that
