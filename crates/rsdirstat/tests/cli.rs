@@ -76,7 +76,11 @@ fn cli_largest_dir_appears_first() {
 #[test]
 fn cli_nonexistent_path_fails() {
     let output = rsdirstat_bin().arg("/nonexistent/path/xyz").output().unwrap();
-    assert!(!output.status.success());
+    assert!(
+        !output.status.success(),
+        "a path that doesn't exist should fail, but it printed:\n{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
 }
 
 /// Both binaries answer `-V` / `--version` with their name and the crate version.
@@ -109,9 +113,13 @@ fn assert_gui_rejects(path: &Path) {
         let _ = child.kill();
         panic!("the server started instead of rejecting {}", path.display());
     };
-    assert!(!status.success());
     let mut stderr = String::new();
     std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
+    assert!(
+        !status.success(),
+        "the server exited successfully ({status}) with {}: {stderr}",
+        path.display()
+    );
     assert!(
         stderr.contains(&format!("can't scan {}", path.display())),
         "stderr: {stderr}"

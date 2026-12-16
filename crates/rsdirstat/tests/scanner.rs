@@ -79,21 +79,32 @@ fn scanner_reports_correct_file_sizes() {
     assert_eq!(by_name["main.rs"], "fn main() {}".len() as u64);
 }
 
+/// Each folder's size is exactly what the files under it hold: more would be a file counted twice
+/// (in two folders, or once for each time the scan reported it), less one left out. Folders
+/// themselves count for nothing.
 #[test]
 fn scanner_tree_sizes_are_consistent() {
     let dir = create_test_dir();
     let tree = scan_to_tree(dir.path());
 
     let root_id = tree.root_id.unwrap();
-    let root_size = tree.nodes[&root_id].size;
+    let size_of = |name: &str| -> u64 {
+        let mut named = tree
+            .nodes
+            .iter()
+            .filter(|&(&id, node)| id != root_id && &*node.name == name);
+        let (_, node) = named.next().unwrap_or_else(|| panic!("no folder {name}"));
+        assert!(named.next().is_none(), "two folders named {name}");
+        node.size
+    };
 
-    // Root size must be at least the sum of known file sizes
-    let min_expected =
-        4096 + 1024 + "fn main() {}".len() as u64 + "mod deep;".len() as u64 + "hello world".len() as u64;
-    assert!(
-        root_size >= min_expected,
-        "root size {root_size} < minimum expected {min_expected}"
-    );
+    let nested = "mod deep;".len() as u64;
+    let src = "fn main() {}".len() as u64 + 1024 + nested;
+    let docs = "hello world".len() as u64;
+    assert_eq!(size_of("nested"), nested, "src/nested");
+    assert_eq!(size_of("src"), src, "src");
+    assert_eq!(size_of("docs"), docs, "docs");
+    assert_eq!(tree.nodes[&root_id].size, src + docs + 4096, "the root");
 }
 
 #[test]

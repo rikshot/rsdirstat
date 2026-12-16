@@ -3,6 +3,7 @@ mod common;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::panic::AssertUnwindSafe;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use common::{
@@ -12,6 +13,7 @@ use futures_util::future::LocalBoxFuture;
 use futures_util::{FutureExt, StreamExt};
 use playwright_rs::expect;
 use playwright_rs::protocol::{HoverOptions, Position, WaitForOptions};
+use rsdirstat_protocol::format_size;
 
 /// Run `f` on a new page in Chromium, traced under `chromium-<case>`; `f` navigates it. The page's
 /// Content-Security-Policy must have blocked nothing.
@@ -91,23 +93,43 @@ async fn breadcrumb_shows_root(page: &playwright_rs::Page) {
     );
 }
 
-async fn toolbar_elements_visible(page: &playwright_rs::Page) {
-    assert!(page.locator("#toolbar").is_visible().await.unwrap());
-    assert!(page.locator("#breadcrumb-bar").is_visible().await.unwrap());
-    assert!(page.locator("#treemap").is_visible().await.unwrap());
-    assert!(page.locator("#depth").is_visible().await.unwrap());
-    assert!(page.locator("#color-mode").is_visible().await.unwrap());
+/// The total size the status bar shows, as its `5 dirs in 0.1s — 16.5 MiB` does.
+async fn status_total(page: &playwright_rs::Page) -> String {
+    let status = text(page, "#status").await;
+    match status.split(" — ").nth(1) {
+        Some(total) => total.to_string(),
+        None => panic!("the status shows no total: {status}"),
+    }
 }
 
-async fn depth_selector_changes_value(page: &playwright_rs::Page) {
+/// The size of the test tree's files that `keep` keeps, as the page shows it.
+fn shown_size(keep: impl Fn(&str, u64) -> bool) -> String {
+    format_size(common::test_files_size(keep))
+}
+
+async fn toolbar_elements_visible(page: &playwright_rs::Page) {
+    for selector in ["#toolbar", "#breadcrumb-bar", "#treemap", "#depth", "#color-mode"] {
+        assert!(
+            page.locator(selector).is_visible().await.unwrap(),
+            "{selector} should be visible"
+        );
+    }
+}
+
+async fn depth_selector_changes_layout(page: &playwright_rs::Page) {
     let depth = page.locator("#depth");
     assert_eq!(depth.input_value(None).await.unwrap(), "6");
+    let canvas = page.locator("#treemap");
+    let initial = canvas.screenshot(None).await.unwrap();
 
     let before = layout_seq(page).await;
     depth.select_option("1", None).await.unwrap();
     wait_for_layout_after(page, before).await;
 
-    assert_eq!(depth.input_value(None).await.unwrap(), "1");
+    // Not just the select's value, which picking an option sets whatever the server does: at depth
+    // 1 the top folders are drawn without what is inside them.
+    let after = canvas.screenshot(None).await.unwrap();
+    assert_ne!(initial, after, "changing the depth should change the treemap");
 }
 
 async fn color_mode_changes_layout(page: &playwright_rs::Page) {
@@ -134,19 +156,26 @@ async fn filter_by_extension(page: &playwright_rs::Page) {
     let filtered = canvas.screenshot(None).await.unwrap();
     assert_ne!(initial, filtered, "extension filter should change the treemap");
     // The total, and so each rect's share in the tooltip, counts only the matching files: the
-    // three .rs files, 9 MB of the 17.3 MB.
-    let status = text(page, "#status").await;
-    assert!(status.contains("— 8.58 MiB"), "filtered total: {status}");
+    // three .rs files.
+    assert_eq!(
+        status_total(page).await,
+        shown_size(|name, _| name.ends_with(".rs")),
+        "the total with the extension filter"
+    );
 
     let before = layout_seq(page).await;
     page.locator("#filter-clear").click(None).await.unwrap();
     wait_for_layout_after(page, before).await;
 
-    assert!(filter_ext.input_value(None).await.unwrap().is_empty());
+    let ext = filter_ext.input_value(None).await.unwrap();
+    assert!(ext.is_empty(), "Clear should empty the extension filter: {ext:?}");
     let cleared = canvas.screenshot(None).await.unwrap();
     assert_eq!(initial, cleared, "clearing the filter should restore the treemap");
-    let status = text(page, "#status").await;
-    assert!(status.contains("— 16.5 MiB"), "total: {status}");
+    assert_eq!(
+        status_total(page).await,
+        shown_size(|_, _| true),
+        "the total once cleared"
+    );
 }
 
 async fn filter_by_name(page: &playwright_rs::Page) {
@@ -159,6 +188,11 @@ async fn filter_by_name(page: &playwright_rs::Page) {
 
     let filtered = canvas.screenshot(None).await.unwrap();
     assert_ne!(initial, filtered, "name filter should change the treemap");
+    assert_eq!(
+        status_total(page).await,
+        shown_size(|name, _| name.contains("main")),
+        "the total with the name filter"
+    );
 }
 
 async fn filter_by_min_size(page: &playwright_rs::Page) {
@@ -166,11 +200,17 @@ async fn filter_by_min_size(page: &playwright_rs::Page) {
     let initial = canvas.screenshot(None).await.unwrap();
 
     let before = layout_seq(page).await;
+    // In MiB, the unit the page starts with.
     page.locator("#filter-min").fill("3", None).await.unwrap();
     wait_for_layout_after(page, before).await;
 
     let filtered = canvas.screenshot(None).await.unwrap();
     assert_ne!(initial, filtered, "size filter should change the treemap");
+    assert_eq!(
+        status_total(page).await,
+        shown_size(|_, size| size >= 3 << 20),
+        "the total with the size filter"
+    );
 }
 
 async fn hover_shows_tooltip(page: &playwright_rs::Page) {
@@ -312,7 +352,10 @@ async fn picker_volume_click_starts_scan(page: &playwright_rs::Page) {
 }
 
 async fn picker_has_volume_details(page: &playwright_rs::Page) {
-    assert!(page.locator("#picker").is_visible().await.unwrap());
+    assert!(
+        page.locator("#picker").is_visible().await.unwrap(),
+        "the page should open on the picker"
+    );
     // The cards arrive with the page's `/volumes` request, after the picker itself.
     page.locator(".volume-card")
         .first()
@@ -346,17 +389,24 @@ fn leaf_dir() -> tempfile::TempDir {
     dir
 }
 
-async fn rescan_button_works(page: &playwright_rs::Page) {
+/// Rescan reads the disk again: a file written after the first scan counts in the new total.
+async fn rescan_reads_the_disk_again(page: &playwright_rs::Page, root: &Path) {
     let rescan = page.locator("#rescan");
     let classes = rescan.evaluate::<String>("el => el.className", ()).await.unwrap();
     assert!(!classes.contains("hidden"), "rescan should be visible: {classes}");
+    assert_eq!(status_total(page).await, shown_size(|_, _| true), "the total before");
 
+    const ADDED: u64 = 1_000_000;
+    std::fs::write(root.join("docs").join("added.bin"), vec![0u8; ADDED as usize]).unwrap();
     let before = layout_seq(page).await;
     rescan.click(None).await.unwrap();
     wait_for_layout_after(page, before).await;
 
-    let status = text(page, "#status").await;
-    assert!(status.contains(" dirs in "), "after rescan: {status}");
+    assert_eq!(
+        status_total(page).await,
+        format_size(common::test_files_size(|_, _| true) + ADDED),
+        "the total after a file was added and the folder rescanned"
+    );
 }
 
 /// The frontend's own checks of its logic and codec, run as WebAssembly in the browser.
@@ -377,11 +427,12 @@ async fn wasm_self_checks(page: &playwright_rs::Page) {
     );
 }
 
-/// A case of the cross-browser suite: `run` on the page of a finished scan of `fixture()`.
+/// A case of the cross-browser suite: `run` on the page of a finished scan of `fixture()`, given
+/// the scanned folder too.
 struct Case {
     name: &'static str,
     fixture: fn() -> tempfile::TempDir,
-    run: for<'a> fn(&'a playwright_rs::Page) -> LocalBoxFuture<'a, ()>,
+    run: for<'a> fn(&'a playwright_rs::Page, &'a Path) -> LocalBoxFuture<'a, ()>,
 }
 
 /// How many cases run at once in one browser.
@@ -433,7 +484,7 @@ async fn run_case(browser: &playwright_rs::Browser, browser_name: &str, case: &C
     let outcome = AssertUnwindSafe(common::with_trace_unit(&page, &label, async {
         page.goto(&server.url, None).await.unwrap();
         wait_for_scan_done(&page).await;
-        (case.run)(&page).await;
+        (case.run)(&page, dir.path()).await;
         common::assert_no_csp_violations(&page).await;
     }))
     .catch_unwind()
@@ -457,16 +508,19 @@ async fn run_case(browser: &playwright_rs::Browser, browser_name: &str, case: &C
 
 /// The cross-browser suite: one test per browser, `e2e_<browser>` (CI selects them by the `e2e`
 /// prefix), running every case listed here (see `run_cases`). A case runs against
-/// `create_test_dir()` unless it names another fixture with `in`.
+/// `create_test_dir()` unless it names another fixture with `in`. Its function takes the page,
+/// and the scanned folder too if the case says `(root)`.
 macro_rules! browser_tests {
     (@fixture) => { create_test_dir };
     (@fixture $fixture:ident) => { $fixture };
-    ($($name:ident => $case:ident $(in $fixture:ident)?),* $(,)?) => {
+    (@run $case:ident) => { |page, _| Box::pin($case(page)) };
+    (@run $case:ident $root:ident) => { |page, $root| Box::pin($case(page, $root)) };
+    ($($name:ident => $case:ident $(($root:ident))? $(in $fixture:ident)?),* $(,)?) => {
         const CASES: &[Case] = &[$(
             Case {
                 name: stringify!($name),
                 fixture: browser_tests!(@fixture $($fixture)?),
-                run: |page| Box::pin($case(page)),
+                run: browser_tests!(@run $case $($root)?),
             },
         )*];
 
@@ -492,7 +546,7 @@ browser_tests! {
     status_bar => status_bar_shows_scan_results,
     breadcrumb => breadcrumb_shows_root,
     toolbar => toolbar_elements_visible,
-    depth => depth_selector_changes_value,
+    depth => depth_selector_changes_layout,
     color_mode => color_mode_changes_layout,
     filter_ext => filter_by_extension,
     filter_name => filter_by_name,
@@ -503,7 +557,7 @@ browser_tests! {
     navigate => click_navigates_into_directory,
     breadcrumb_back => breadcrumb_click_navigates_back,
     click_leaf_dir => click_navigates_into_directory in leaf_dir,
-    rescan => rescan_button_works,
+    rescan => rescan_reads_the_disk_again(root),
     reload => reload_keeps_treemap_in_sync_with_toolbar,
     // In-browser unit checks of the actual wasm exports.
     wasm_self_checks => wasm_self_checks,
@@ -567,8 +621,14 @@ async fn e2e_layouts_stay_behind_the_picker() {
         let before = layout_seq(page).await;
         resize(page).await;
         wait_for_layout_after(page, before).await;
-        assert!(page.locator("#picker").is_visible().await.unwrap());
-        assert!(!page.locator("#treemap-view").is_visible().await.unwrap());
+        assert!(
+            page.locator("#picker").is_visible().await.unwrap(),
+            "the picker should still show after the layout"
+        );
+        assert!(
+            !page.locator("#treemap-view").is_visible().await.unwrap(),
+            "the layout should not bring the treemap back over the picker"
+        );
     })
     .await;
 }
@@ -587,7 +647,10 @@ async fn e2e_failed_rescan_keeps_the_picker() {
         page.locator(".volume-card").first().wait_for(visible()).await.unwrap();
         resize(page).await;
         assert_no_layout_after(page, 0, "a reloaded tab got a layout while the server waits for a path").await;
-        assert!(!page.locator("#treemap-view").is_visible().await.unwrap());
+        assert!(
+            !page.locator("#treemap-view").is_visible().await.unwrap(),
+            "the reloaded tab should stay on the picker"
+        );
     })
     .await;
 }
@@ -832,6 +895,9 @@ async fn e2e_tabs_have_independent_views() {
             page.goto(&server.url, None).await.unwrap();
             wait_for_scan_done(page).await;
         }
+        // All read before the first tab does anything: a layout the second tab got for the first
+        // tab's view would otherwise already be counted, and the check after would pass.
+        let second_seq = layout_seq(&second).await;
         let second_crumbs = text(&second, "#crumbs").await;
         let second_canvas = second.locator("#treemap").screenshot(None).await.unwrap();
 
@@ -845,15 +911,23 @@ async fn e2e_tabs_have_independent_views() {
 
         assert_no_layout_after(
             &second,
-            layout_seq(&second).await,
+            second_seq,
             "the second tab got a layout for the first tab's view",
         )
         .await;
-        assert_eq!(text(&second, "#crumbs").await, second_crumbs);
+        assert_eq!(
+            text(&second, "#crumbs").await,
+            second_crumbs,
+            "the second tab's breadcrumb moved"
+        );
         assert_eq!(
             second.locator("#treemap").screenshot(None).await.unwrap(),
-            second_canvas
+            second_canvas,
+            "the second tab's treemap changed"
         );
+        for page in [&first, &second] {
+            common::assert_no_csp_violations(page).await;
+        }
     })
     .await;
     let _ = browser.close().await;
