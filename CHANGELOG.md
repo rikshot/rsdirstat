@@ -20,8 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The page is served with a Content-Security-Policy that lets it run only its own scripts and
   use only its own stylesheet: should markup ever get into it, that can't run anything.
-- The test suite's dependencies are updated past GHSA-m665-v7pm-7grj (`zip`). rsdirstat itself
-  never included `zip`.
+- The test suite's dependencies are updated past GHSA-m665-v7pm-7grj (`zip`), RUSTSEC-2026-0592
+  (`url`) and RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659 (`serde_json`).
+  rsdirstat itself never included any of them.
 
 ## [0.2.0] - 2026-10-17
 

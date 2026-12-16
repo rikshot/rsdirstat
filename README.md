@@ -178,7 +178,7 @@ The test suite runs with [cargo-nextest](https://nexte.st). The browser tests (`
 
 ```sh
 cargo install --locked cargo-nextest trunk
-cargo install --locked playwright-rs@0.21.0 --features cli   # the version in Cargo.lock
+cargo install --locked playwright-rs@0.22.0 --features cli   # the version in Cargo.lock
 playwright-rs install chromium firefox webkit   # add --with-deps on Linux
 
 cargo nextest run   # the browser tests build the frontend first if it's missing or stale

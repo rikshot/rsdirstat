@@ -27,7 +27,7 @@ anyhow.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
 clap.workspace = true
 data-encoding = "2"
-getrandom = "0.3"
+getrandom = "0.4"
 mimalloc = "0.1"
 # On Windows, open the browser with ShellExecuteExW rather than by starting PowerShell.
 open = { version = "5", features = ["shellexecute-on-windows"] }
@@ -44,14 +44,14 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time",
 tower-http = { version = "0.7", features = ["compression-gzip"] }
 
 [dev-dependencies]
-playwright-rs = { version = "0.21", features = ["screenshot-diff"] }
+playwright-rs = { version = "0.22", features = ["screenshot-diff"] }
 futures-util = "0.3"
 
 [target.'cfg(unix)'.dev-dependencies]
 libc.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_System_Threading"] }
+windows-sys = { version = "0.101", features = ["Win32_System_Console", "Win32_System_Threading"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 rsdirstat-macos.workspace = true

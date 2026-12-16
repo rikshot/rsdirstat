@@ -176,7 +176,7 @@ async fn filter_by_min_size(page: &playwright_rs::Page) {
 async fn hover_shows_tooltip(page: &playwright_rs::Page) {
     let tooltip = page.locator("#tooltip");
     let display = tooltip
-        .evaluate::<String, ()>("el => getComputedStyle(el).display", None)
+        .evaluate::<String>("el => getComputedStyle(el).display", ())
         .await
         .unwrap();
     assert_eq!(display, "none");
@@ -350,7 +350,7 @@ fn leaf_dir() -> tempfile::TempDir {
 
 async fn rescan_button_works(page: &playwright_rs::Page) {
     let rescan = page.locator("#rescan");
-    let classes = rescan.evaluate::<String, ()>("el => el.className", None).await.unwrap();
+    let classes = rescan.evaluate::<String>("el => el.className", ()).await.unwrap();
     assert!(!classes.contains("hidden"), "rescan should be visible: {classes}");
 
     let before = layout_seq(page).await;
