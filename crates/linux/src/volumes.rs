@@ -20,6 +20,22 @@ const LOCAL_FILESYSTEMS: [&str; 19] = [
     "hfsplus", "iso9660", "udf", "squashfs", "erofs", "overlay",
 ];
 
+/// Network and virtual-machine filesystems, whose source is no device path: an NFS export
+/// (`nas:/export`), an SMB share, a ceph cluster, sshfs's `user@host:` (which may name no path), a
+/// 9p or virtiofs tag a VM's host shares a folder under, and WSL's Windows drives (drvfs on WSL 1,
+/// 9p or virtiofs on WSL 2).
+const NETWORK_FILESYSTEMS: [&str; 9] = [
+    "nfs",
+    "nfs4",
+    "cifs",
+    "smb3",
+    "9p",
+    "virtiofs",
+    "fuse.sshfs",
+    "ceph",
+    "drvfs",
+];
+
 /// The mount points whose probe hasn't returned yet. Another would only be one more thread stuck on
 /// the same dead mount, every time the picker is shown.
 static PROBING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
@@ -84,10 +100,12 @@ pub fn list_volumes() -> Vec<VolumeInfo> {
 /// Whether `mount` is a volume to offer. Not a pseudo-filesystem (proc, sysfs, tmpfs, cgroup2, ...),
 /// whose source isn't a device path. Some real filesystems have none either: the root filesystem
 /// whatever backs it (composefs's overlay on Fedora Atomic, a container's overlay; not the `rootfs`
-/// old kernels list besides the real root), and ZFS datasets (`pool/dataset`). Nor a snap's loopback
-/// mount, nor a bind mount of a folder of a filesystem (the Firefox snap's `host-hunspell`, a
-/// container's files), which shows part of a volume offered already. A btrfs subvolume mounts a
-/// folder of its filesystem too, but is a volume of its own (Fedora's `/` and `/home`).
+/// old kernels list besides the real root), ZFS datasets (`pool/dataset`), a share on another
+/// machine (`host:/path`), and the network and VM filesystems (`NETWORK_FILESYSTEMS`). Nor a snap's
+/// loopback mount, nor a bind mount of a folder of a filesystem (the Firefox snap's
+/// `host-hunspell`, a container's files), which shows part of a volume offered already. A btrfs
+/// subvolume mounts a folder of its filesystem too, but is a volume of its own (Fedora's `/` and
+/// `/home`).
 fn is_volume(mount: &Mount) -> bool {
     let Mount {
         root,
@@ -96,9 +114,21 @@ fn is_volume(mount: &Mount) -> bool {
         source,
         ..
     } = *mount;
-    (source.starts_with('/') || (mount_point == "/" && fs_type != "rootfs") || fs_type == "zfs")
+    (source.starts_with('/')
+        || is_remote_source(source)
+        || NETWORK_FILESYSTEMS.contains(&fs_type)
+        || (mount_point == "/" && fs_type != "rootfs")
+        || fs_type == "zfs")
         && (root == "/" || fs_type == "btrfs")
         && !mount_point.starts_with("/snap/")
+}
+
+/// Whether `source` names a path on another machine, `host:/path` as NFS, sshfs and the like write
+/// it (`nas:/export`, `user@host:/`, `[fe80::1]:/export`, ceph's `10.0.0.1:6789:/`).
+fn is_remote_source(source: &str) -> bool {
+    source
+        .split_once(":/")
+        .is_some_and(|(host, _)| !host.is_empty() && !host.contains('/'))
 }
 
 /// /proc/self/mountinfo escapes a space, tab, newline or backslash in a mount point as octal
@@ -162,6 +192,19 @@ mod tests {
             // Fedora: both are subvolumes of one btrfs filesystem.
             "60 1 0:33 /root / rw,relatime shared:1 - btrfs /dev/nvme0n1p3 rw,subvol=/root",
             "61 60 0:33 /home /home rw,relatime shared:2 - btrfs /dev/nvme0n1p3 rw,subvol=/home",
+            // Shares of other machines, and of a VM's host.
+            "80 29 0:70 / /mnt/nas rw,relatime - nfs4 nas.lan:/export rw,vers=4.2",
+            "81 29 0:71 / /srv/old rw - nfs 192.168.1.10:/srv/data rw,vers=3",
+            "82 29 0:72 / /mnt/v6 rw - nfs4 [fd00::1]:/export rw",
+            "83 29 0:73 / /home/u/box rw,nosuid,nodev - fuse.sshfs user@host:/ rw,user_id=1000",
+            "84 29 0:74 / /home/u/home rw,nosuid,nodev - fuse.sshfs host: rw,user_id=1000",
+            "85 29 0:75 / /mnt/ceph rw - ceph 10.0.0.1:6789:/ rw,name=admin",
+            "86 29 0:76 / /mnt/smb rw - smb3 //nas.lan/share rw",
+            "87 29 0:77 / /mnt/host rw - 9p hostshare rw,trans=virtio",
+            "88 29 0:78 / /mnt/shared rw - virtiofs myfs rw",
+            // WSL 2's C: drive, and WSL 1's D:.
+            "89 29 0:79 / /mnt/c rw,noatime - 9p C:\\134 rw,dirsync,aname=drvfs;path=C:\\;uid=1000",
+            "90 29 0:80 / /mnt/d rw,noatime - drvfs D:\\134 rw",
         ] {
             assert!(volume(line), "{line}");
         }
@@ -173,6 +216,13 @@ mod tests {
             "50 29 7:3 / /snap/core22/1380 ro - squashfs /dev/loop3 ro",
             "70 29 0:60 / /var/lib/docker/overlay2/x/merged rw - overlay overlay rw",
             "345 33 259:5 /usr/share/hunspell /var/snap/firefox/common/host-hunspell ro,noexec shared:1 - ext4 /dev/nvme0n1p5 rw",
+            // A desktop's own FUSE mounts, and the plumbing of NFS and systemd's automounts.
+            "91 29 0:81 / /run/user/1000/gvfs rw,nosuid,nodev - fuse.gvfsd-fuse gvfsd-fuse rw,user_id=1000",
+            "92 29 0:82 / /run/user/1000/doc rw,nosuid,nodev - fuse.portal portal rw,user_id=1000",
+            "93 29 0:83 / /run/rpc_pipefs rw - rpc_pipefs sunrpc rw",
+            "94 29 0:84 / /mnt/nas rw - autofs systemd-1 rw,fd=50,pgrp=1,timeout=0",
+            // A bind mount of a folder of a VM host's share.
+            "95 29 0:77 /sub /srv/sub rw - 9p hostshare rw,trans=virtio",
         ] {
             assert!(!volume(line), "{line}");
         }
