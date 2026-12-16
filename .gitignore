@@ -5,3 +5,4 @@ crates/rsdirstat/tests/snapshots/**/*-actual.png
 crates/rsdirstat/tests/snapshots/**/*-diff.png
 crates/rsdirstat/tests/traces/
 crates/rsdirstat/dist/
+/lcov.info
