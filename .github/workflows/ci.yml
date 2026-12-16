@@ -64,7 +64,8 @@ jobs:
           components: llvm-tools
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
-          tool: nextest,trunk,cargo-llvm-cov
+          # trunk is pinned to the version releases build with (.github/build-setup.yml).
+          tool: nextest,trunk@0.22.2,cargo-llvm-cov
       - uses: ./.github/actions/setup-playwright
       # Build the frontend up front, outside the instrumented test run. The test harness only
       # rebuilds a bundle that is missing or older than its sources, so here it never has to.
@@ -134,6 +135,6 @@ jobs:
           target: wasm32-unknown-unknown
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
-          tool: trunk
+          tool: trunk@0.22.2
       - run: trunk build --release
       - run: cargo build --locked --release

@@ -136,7 +136,7 @@ jobs:
       - name: "Install trunk"
         uses: "taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c"
         with:
-          "tool": "trunk"
+          "tool": "trunk@0.22.2"
       - name: "Build embedded frontend bundle"
         run: "trunk build --release"
       - name: Install dist

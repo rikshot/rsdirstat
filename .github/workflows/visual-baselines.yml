@@ -32,7 +32,7 @@ jobs:
           target: wasm32-unknown-unknown
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
-          tool: nextest,trunk
+          tool: nextest,trunk@0.22.2
       - uses: ./.github/actions/setup-playwright
       - run: trunk build
       # Same profile and environment as the CI test job (`CI` is set on every runner, so the

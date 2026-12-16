@@ -8,6 +8,9 @@
 - name: Install trunk
   uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
   with:
-    tool: trunk
+    # Pinned (and wasm-opt in Trunk.toml), so the frontend a release embeds doesn't depend
+    # on whichever trunk is newest when the tag is pushed. Keep the version in step with
+    # ci.yml, publish.yml and visual-baselines.yml.
+    tool: trunk@0.22.2
 - name: Build embedded frontend bundle
   run: trunk build --release
