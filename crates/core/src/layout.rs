@@ -623,6 +623,112 @@ mod tests {
         assert_eq!(grown.size, 8_000, "a change under the view is seen");
     }
 
+    /// Sizes kept for one filter or one view root aren't used for another: a change of either
+    /// computes them afresh.
+    #[test]
+    fn filtered_sizes_follow_the_filter_and_the_view_root() {
+        let mut tree = DirTree::new();
+        tree.add_dir(1, 0, "root", &[]);
+        tree.add_dir(2, 1, "src", &[("main.rs", 5_000, 1), ("notes.txt", 2_500, 1)]);
+        tree.add_dir(3, 1, "docs", &[("readme.txt", 4_000, 1), ("a.rs", 1_000, 1)]);
+        let filter = |extension: &str| FilterConfig {
+            extensions: vec![extension.into()],
+            ..FilterConfig::default()
+        };
+        let (rs, txt) = (filter("rs"), filter("txt"));
+        let changed = |id| tree.node(id).unwrap().changed();
+        let mut filtered = FilteredSizes::default();
+        let mut size = |view_root, filter: &FilterConfig| {
+            let config = LayoutConfig {
+                filter,
+                ..default_config()
+            };
+            compute_layout(&tree, view_root, 800.0, 600.0, &config, &mut filtered).size
+        };
+        assert_eq!(size(1, &rs), 6_000);
+        assert_eq!(size(1, &txt), 6_500, "another filter");
+        assert_eq!(size(2, &txt), 2_500, "another view root");
+        assert_eq!(size(3, &txt), 4_000);
+        assert_eq!(size(3, &rs), 1_000);
+        assert_eq!(size(1, &rs), 6_000, "and back");
+        assert_eq!(filtered.key, Some((1, changed(1), rs)));
+    }
+
+    /// Every rect lies inside the content of the folder it is drawn in, below that folder's header,
+    /// and none overlaps a sibling, at every level of nesting.
+    #[test]
+    fn nested_rects_lie_inside_their_folders_content() {
+        let mut tree = DirTree::new();
+        tree.add_dir(1, 0, "root", &[("top.bin", 300_000, 0)]);
+        let mut next_id = 2;
+        for a in 0..3u64 {
+            let dir_a = next_id;
+            next_id += 1;
+            tree.add_dir(dir_a, 1, &format!("a{a}"), &[("a.bin", 200_000 + a * 50_000, 0)]);
+            for b in 0..3u64 {
+                let dir_b = next_id;
+                next_id += 1;
+                let files: Vec<(String, u64, i64)> = (0..4)
+                    .map(|f| (format!("f{f}"), 40_000 + (b + f) * 10_000, 0))
+                    .collect();
+                let files: Vec<(&str, u64, i64)> = files.iter().map(|(n, s, m)| (n.as_str(), *s, *m)).collect();
+                tree.add_dir(dir_b, dir_a, &format!("b{b}"), &files);
+                tree.add_dir(next_id, dir_b, "c", &[("deep.bin", 60_000, 0)]);
+                next_id += 1;
+            }
+        }
+        let config = LayoutConfig {
+            max_depth: 4,
+            ..default_config()
+        };
+        let rects = layout(&tree, 1, 1600.0, 1000.0, &config);
+        assert!(
+            rects.iter().any(|rect| rect.depth == 3),
+            "the tree must nest four levels deep for this test to mean anything"
+        );
+
+        let eps = 0.01_f32;
+        let mut nested = 0;
+        for rect in rects.iter().filter(|rect| rect.parent_id != 1) {
+            let folder = rects
+                .iter()
+                .find(|folder| folder.id == rect.parent_id)
+                .unwrap_or_else(|| panic!("'{}' is drawn in a folder that isn't", rect.name));
+            assert_eq!(
+                folder.kind,
+                RectKind::Container,
+                "'{}' holds '{}'",
+                folder.name,
+                rect.name
+            );
+            assert_eq!(rect.depth, folder.depth + 1);
+            let top = folder.y + folder.header_height();
+            assert!(
+                rect.x >= folder.x - eps
+                    && rect.x + rect.w <= folder.x + folder.w + eps
+                    && rect.y >= top - eps
+                    && rect.y + rect.h <= folder.y + folder.h + eps,
+                "'{}' {:?} lies outside the content of '{}' {:?} below its header at {top}",
+                rect.name,
+                (rect.x, rect.y, rect.w, rect.h),
+                folder.name,
+                (folder.x, folder.y, folder.w, folder.h),
+            );
+            nested += 1;
+        }
+        assert!(nested > 20, "only {nested} nested rects");
+        assert!(
+            rects.iter().filter(|rect| rect.header_height() > 0.0).count() > 5,
+            "folders with headers to keep below"
+        );
+
+        for (i, a) in rects.iter().enumerate() {
+            for b in rects[i + 1..].iter().filter(|b| b.parent_id == a.parent_id) {
+                assert!(!rects_overlap(a, b), "'{}' and '{}' overlap", a.name, b.name);
+            }
+        }
+    }
+
     #[test]
     fn empty_tree_produces_empty_layout() {
         let tree = DirTree::new();
