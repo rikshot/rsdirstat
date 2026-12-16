@@ -13,6 +13,8 @@ use rsdirstat_core::scan::{
     DirJob, DirSink, ScanEvent, ScanOptions, Started, UnixDir, cpu_count, node_id, open_root, run_scan,
 };
 
+use crate::volumes::{c_chars, mount_table};
+
 /// The most worker threads a scan uses by default. More only queue up in the kernel, which serializes much of
 /// `openat` and `getattrlistbulk` on a volume: on a 10-core Mac with warm caches, /System/Library
 /// scans in 1.7 s with 3–4 threads and in 5.6 s with 10, which also burn 47 s of kernel CPU.
@@ -104,8 +106,16 @@ pub fn scan(
     let meta = root
         .metadata()
         .with_context(|| format!("can't stat {}", path.display()))?;
-    let root_dev = meta.dev() as i32;
-    let id = mac_node_id(root_dev, meta.ino());
+    let scope = Scope {
+        root_dev: meta.dev() as i32,
+        cross_filesystems: options.cross_filesystems,
+        remote_mounts: if options.cross_filesystems {
+            RemoteMounts::default()
+        } else {
+            RemoteMounts::mounted()
+        },
+    };
+    let id = mac_node_id(scope.root_dev, meta.ino());
     let root = UnixDir::Root(Arc::new(OwnedFd::from(root)));
     let threads = options
         .threads
@@ -116,20 +126,96 @@ pub fn scan(
         id,
         cancel,
         threads,
-        move |dir, buffer, sink| read_dir(dir, buffer, sink, root_dev, options.cross_filesystems),
+        move |dir, buffer, sink| read_dir(dir, buffer, sink, &scope),
     )?;
     Ok(())
 }
 
+/// What a scan goes by to tell which of the entries it finds to leave out.
+struct Scope {
+    /// The root's device, as listings give it.
+    root_dev: i32,
+    /// Whether the scan goes into other filesystems mounted inside the root; if not, it leaves out
+    /// what is on another device than the root's.
+    cross_filesystems: bool,
+    /// The network shares mounted as the scan began, for a scan that doesn't cross filesystems to
+    /// tell without asking them that they're other filesystems (see `mount_point_id`).
+    remote_mounts: RemoteMounts,
+}
+
+/// The filesystems mounted as the scan began that aren't on this machine's disks (no `MNT_LOCAL`: a
+/// network share, most FUSE mounts), as the kernel last knew them (`mount_table`), which costs no
+/// call into any of them.
+#[derive(Default)]
+struct RemoteMounts(Vec<RemoteMount>);
+
+struct RemoteMount {
+    /// Where it is mounted, as the kernel names it: through firmlinks (`/Users/...`, even if it was
+    /// mounted at `/System/Volumes/Data/Users/...`), as `F_GETPATH` names a directory.
+    path: Vec<u8>,
+    /// Its device, the first word of its `f_fsid`: what `stat` and listings report for its files.
+    dev: i32,
+}
+
+impl RemoteMounts {
+    /// The ones mounted now.
+    fn mounted() -> Self {
+        let remote = mount_table()
+            .iter()
+            .filter(|mount| mount.f_flags & libc::MNT_LOCAL as u32 == 0)
+            .map(|mount| RemoteMount {
+                path: c_chars(&mount.f_mntonname),
+                dev: fsid_dev(mount.f_fsid),
+            })
+            .collect();
+        Self(remote)
+    }
+
+    /// The device of the share mounted on `entry` of the directory `dir`, if it is one of these.
+    /// Should two be mounted there, the later one, which hides the other.
+    fn device(&self, dir: &OwnedFd, entry: &ParsedEntry) -> Option<i32> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let mut path = dir_path(dir)?;
+        if !path.ends_with(b"/") {
+            path.push(b'/');
+        }
+        path.extend_from_slice(entry.c_name.to_bytes());
+        self.0
+            .iter()
+            .rev()
+            .find(|mount| mount.path == path)
+            .map(|mount| mount.dev)
+    }
+}
+
+/// The device of a filesystem by its `f_fsid`: its first word, as the kernel fills `st_dev` from it.
+fn fsid_dev(fsid: libc::fsid_t) -> i32 {
+    // SAFETY: `fsid_t` is <sys/mount.h>'s `struct { int32_t val[2]; }`, which libc mirrors as a
+    // `#[repr(C)]` struct of that array (and a zero-sized marker), with its field private: it has
+    // the size and layout of `[i32; 2]`, for which every bit pattern is valid. `transmute` checks
+    // the sizes when it compiles.
+    let [dev, _] = unsafe { std::mem::transmute::<libc::fsid_t, [i32; 2]>(fsid) };
+    dev
+}
+
+/// The path of the open directory `dir`, as the kernel names it (`F_GETPATH`), for finding what is
+/// mounted in it in the mount table, which names mount points the same way. Asked of `dir` itself,
+/// on the filesystem being read, not of anything mounted in it.
+fn dir_path(dir: &OwnedFd) -> Option<Vec<u8>> {
+    let mut path = [0u8; libc::MAXPATHLEN as usize];
+    // SAFETY: `dir` is an open descriptor, and F_GETPATH writes at most MAXPATHLEN bytes, its NUL
+    // included, to the buffer it's given, which `path` is.
+    if unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_GETPATH, path.as_mut_ptr()) } == -1 {
+        return None;
+    }
+    Some(CStr::from_bytes_until_nul(&path).ok()?.to_bytes().to_vec())
+}
+
 /// Read one directory with `getattrlistbulk`, which returns entries and their attributes in
 /// batches, so files need no further syscalls.
-fn read_dir(
-    dir: &DirJob<UnixDir>,
-    buffer: &mut [u8],
-    sink: &mut DirSink<'_, UnixDir>,
-    root_dev: i32,
-    cross_filesystems: bool,
-) {
+fn read_dir(dir: &DirJob<UnixDir>, buffer: &mut [u8], sink: &mut DirSink<'_, UnixDir>, scope: &Scope) {
     let Some(fd) = dir.open(sink) else { return };
     loop {
         let count = match read_entries(&fd, buffer) {
@@ -151,12 +237,14 @@ fn read_dir(
                     continue;
                 }
             };
-            if matches!(parsed.c_name.to_bytes(), b"." | b"..") || !(cross_filesystems || parsed.dev_id == root_dev) {
+            if matches!(parsed.c_name.to_bytes(), b"." | b"..")
+                || !(scope.cross_filesystems || parsed.dev_id == scope.root_dev)
+            {
                 continue;
             }
             let id = || mac_node_id(parsed.dev_id, parsed.file_id);
             match parsed.obj_type {
-                VDIR => match dir_id(&fd, &parsed, root_dev, cross_filesystems) {
+                VDIR => match dir_id(&fd, &parsed, scope) {
                     Ok(Some(id)) => {
                         let child = UnixDir::Child(Arc::clone(&fd), parsed.c_name.to_owned());
                         sink.dir(id, &parsed.name, child);
@@ -211,9 +299,9 @@ fn entries(buffer: &[u8], count: usize) -> impl Iterator<Item = Result<ParsedEnt
 
 /// The node id of the subdirectory `entry` in the directory `dir`, `None` if the scan leaves it out,
 /// or the error of the `fstatat` that would tell.
-fn dir_id(dir: &OwnedFd, entry: &ParsedEntry, root_dev: i32, cross_filesystems: bool) -> io::Result<Option<u64>> {
+fn dir_id(dir: &OwnedFd, entry: &ParsedEntry, scope: &Scope) -> io::Result<Option<u64>> {
     if entry.mount_status != 0 {
-        return mount_point_id(dir, entry, root_dev, cross_filesystems);
+        return mount_point_id(dir, entry, scope);
     }
     // A firmlink's FILEID is its own, not that of the directory it leads to, which the scan can also
     // reach under `/System/Volumes/Data`: `fstatat` reports that one, so both names get one id and
@@ -234,22 +322,32 @@ fn mac_node_id(dev: i32, ino: u64) -> u64 {
     node_id(dev as u32 as u64, ino)
 }
 
-/// The node id of the mount point `entry` in the directory `dir`, or `None` if the scan leaves it
-/// out: when not crossing filesystems, one of another filesystem than the root's (a volume, `/dev`),
-/// and an automount trigger, which looking at would mount. The root's own filesystem can be mounted
-/// inside it too: `/System/Volumes/Data`, the data volume `/` reports the device of.
-fn mount_point_id(
-    dir: &OwnedFd,
-    entry: &ParsedEntry,
-    root_dev: i32,
-    cross_filesystems: bool,
-) -> io::Result<Option<u64>> {
-    if !cross_filesystems && entry.mount_status & DIR_MNTSTATUS_TRIGGER != 0 {
-        return Ok(None);
+/// The node id of the mount point `entry` in the directory `dir`, `None` if the scan leaves it out,
+/// or the error of the `fstatat` that would tell. When not crossing filesystems, it leaves out one
+/// of another filesystem than the root's (a volume, `/dev`), and an automount trigger, which looking
+/// at would mount. The root's own filesystem can be mounted inside it too: `/System/Volumes/Data`,
+/// the data volume `/` reports the device of.
+///
+/// The entry's own attributes are the covered directory's; only an `fstatat`, which goes into the
+/// mounted filesystem, tells which that is. A local disk answers at once, but a network share whose
+/// server is gone doesn't, for minutes or for good on a hard mount, and the scan would stall on it.
+/// So a scan that doesn't cross filesystems leaves out a share the mount table shows on another
+/// device without asking it. A local mount is asked, as is one mounted since the scan began.
+fn mount_point_id(dir: &OwnedFd, entry: &ParsedEntry, scope: &Scope) -> io::Result<Option<u64>> {
+    if !scope.cross_filesystems {
+        if entry.mount_status & DIR_MNTSTATUS_TRIGGER != 0 {
+            return Ok(None);
+        }
+        if scope
+            .remote_mounts
+            .device(dir, entry)
+            .is_some_and(|dev| dev != scope.root_dev)
+        {
+            return Ok(None);
+        }
     }
-    // The entry's own attributes are the covered directory's; `fstatat` reports the mount's root.
     let stat = stat_at(dir, entry)?;
-    Ok((cross_filesystems || stat.st_dev == root_dev).then(|| mac_node_id(stat.st_dev, stat.st_ino)))
+    Ok((scope.cross_filesystems || stat.st_dev == scope.root_dev).then(|| mac_node_id(stat.st_dev, stat.st_ino)))
 }
 
 /// `fstatat` of `entry` in `dir`, which unlike its attributes goes through to what is mounted on it,
@@ -441,6 +539,8 @@ impl<'a> Fields<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
     use super::*;
 
     /// Every common attribute `SCAN_ATTRS` asks for but ATTR_CMN_ERROR, which a filesystem returns
@@ -703,7 +803,11 @@ mod tests {
     /// The firmlink flag and the id `read_dir` gives each subdirectory of `path`, by name.
     fn subdir_ids(path: &str) -> std::collections::HashMap<String, (bool, Option<u64>)> {
         let fd = open_root(Path::new(path)).expect("open");
-        let dev = std::fs::metadata(path).expect("stat").dev() as i32;
+        let scope = Scope {
+            root_dev: std::fs::metadata(path).expect("stat").dev() as i32,
+            cross_filesystems: false,
+            remote_mounts: RemoteMounts::mounted(),
+        };
         let mut buffer = vec![0u8; 64 * 1024];
         let mut ids = std::collections::HashMap::new();
         loop {
@@ -715,11 +819,67 @@ mod tests {
                 // A real listing, ATTR_CMN_ERROR asked for: every entry parses.
                 let parsed = entry.unwrap_or_else(|unreadable| panic!("{path}: {unreadable:?}"));
                 if parsed.obj_type == VDIR {
-                    let id = dir_id(&fd, &parsed, dev, false).ok().flatten();
+                    let id = dir_id(&fd, &parsed, &scope).ok().flatten();
                     ids.insert(parsed.name.to_string(), (parsed.firmlink, id));
                 }
             }
         }
+    }
+
+    /// The mount table names a mount point as `F_GETPATH` names the directory it's in, which is how
+    /// `RemoteMounts` finds a share without asking it. Checked on the local mounts, which name theirs
+    /// the same way and won't hang: the data volume's own, `/dev`, and any under a firmlink.
+    #[test]
+    fn mount_points_are_named_as_their_directories_are() {
+        let mut checked = 0;
+        for mount in mount_table()
+            .iter()
+            .filter(|mount| mount.f_flags & libc::MNT_LOCAL as u32 != 0)
+        {
+            let path = std::ffi::OsString::from_vec(c_chars(&mount.f_mntonname));
+            let path = Path::new(&path);
+            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+                continue;
+            };
+            let Ok(parent) = std::fs::File::open(parent) else {
+                continue;
+            };
+            let mut named = dir_path(&OwnedFd::from(parent)).expect("F_GETPATH");
+            if !named.ends_with(b"/") {
+                named.push(b'/');
+            }
+            named.extend_from_slice(name.as_bytes());
+            assert_eq!(Path::new(std::ffi::OsStr::from_bytes(&named)), path);
+            checked += 1;
+        }
+        assert!(checked > 0, "no local mount point to check");
+    }
+
+    /// A scan that stays on its root's filesystem leaves out a mount point the table shows a share
+    /// of another device on, whatever an `fstatat` of it would have said.
+    #[test]
+    fn a_share_on_another_device_is_left_out_by_the_table() {
+        let fd = OwnedFd::from(std::fs::File::open("/System/Volumes").expect("open"));
+        let entry = Attrs::dir("Data", 0, libc::DIR_MNTSTATUS_MNTPOINT).build();
+        let entry = parse_entry(&entry).expect("entry should parse");
+        // A root on the data volume, which keeps its mount point in, as a scan of `/` does.
+        let root_dev = std::fs::metadata("/System/Volumes/Data").expect("stat").dev() as i32;
+        let scope = |remote_mounts| Scope {
+            root_dev,
+            cross_filesystems: false,
+            remote_mounts,
+        };
+        assert!(
+            mount_point_id(&fd, &entry, &scope(RemoteMounts::default()))
+                .unwrap()
+                .is_some()
+        );
+        let share = RemoteMounts(vec![RemoteMount {
+            path: b"/System/Volumes/Data".to_vec(),
+            dev: root_dev.wrapping_add(1),
+        }]);
+        assert_eq!(share.device(&fd, &entry), Some(root_dev.wrapping_add(1)));
+        assert_eq!(mount_point_id(&fd, &entry, &scope(share)).unwrap(), None);
     }
 
     #[test]

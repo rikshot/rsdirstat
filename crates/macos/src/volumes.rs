@@ -65,7 +65,7 @@ pub fn list_volumes() -> Vec<VolumeInfo> {
 /// The mounted filesystems, as the kernel last knew them (`MNT_NOWAIT`): asking each one would wait
 /// on a network share whose server is gone, for minutes or for good, and hold up the picker. Their
 /// block counts are 64-bit, unlike `statvfs`'s on macOS.
-fn mount_table() -> Vec<libc::statfs> {
+pub(crate) fn mount_table() -> Vec<libc::statfs> {
     loop {
         let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
         let Ok(count) = usize::try_from(count) else {
@@ -94,7 +94,7 @@ fn statfs(path: &CStr) -> Option<libc::statfs> {
 }
 
 /// The bytes of one of statfs's NUL-terminated name fields.
-fn c_chars(chars: &[libc::c_char]) -> Vec<u8> {
+pub(crate) fn c_chars(chars: &[libc::c_char]) -> Vec<u8> {
     chars.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect()
 }
 
