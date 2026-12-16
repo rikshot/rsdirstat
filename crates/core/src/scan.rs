@@ -98,43 +98,48 @@ fn raise_fd_limit() {
     // The scanner keeps a descriptor open for every directory with subdirectories still queued (see
     // `UnixDir`), which can outgrow the default soft limit (256 on macOS) on a deep or wide tree.
     // Raise it to the hard limit.
-    unsafe {
-        let mut rlim = libc::rlimit::default();
-        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) != 0 {
-            eprintln!("getrlimit(RLIMIT_NOFILE) failed: {}", std::io::Error::last_os_error());
-            return;
-        }
-        if rlim.rlim_cur >= rlim.rlim_max && rlim.rlim_max != libc::RLIM_INFINITY {
-            return;
-        }
-        rlim.rlim_cur = rlim.rlim_max;
-        if libc::setrlimit(libc::RLIMIT_NOFILE, &rlim) == 0 {
-            return;
-        }
-        // macOS rejects rlim_cur == RLIM_INFINITY and caps it at the per-process ceiling, so the
-        // raise above silently fails there and leaves the 256 default in place. Retry with the
-        // kernel's actual limit (kern.maxfilesperproc) instead of giving up.
-        #[cfg(target_os = "macos")]
-        {
-            let mut open_max: libc::c_int = 0;
-            let mut size = std::mem::size_of::<libc::c_int>();
-            if libc::sysctlbyname(
+    let mut rlim = libc::rlimit::default();
+    // SAFETY: `rlim` is a live, writable `rlimit`, the one thing getrlimit writes through.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) } != 0 {
+        eprintln!("getrlimit(RLIMIT_NOFILE) failed: {}", io::Error::last_os_error());
+        return;
+    }
+    if rlim.rlim_cur >= rlim.rlim_max && rlim.rlim_max != libc::RLIM_INFINITY {
+        return;
+    }
+    rlim.rlim_cur = rlim.rlim_max;
+    // SAFETY: `rlim` is an initialized `rlimit`, which setrlimit only reads.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &rlim) } == 0 {
+        return;
+    }
+    // macOS rejects rlim_cur == RLIM_INFINITY and caps it at the per-process ceiling, so the
+    // raise above silently fails there and leaves the 256 default in place. Retry with the
+    // kernel's actual limit (kern.maxfilesperproc) instead of giving up.
+    #[cfg(target_os = "macos")]
+    {
+        let mut open_max: libc::c_int = 0;
+        let mut size = std::mem::size_of::<libc::c_int>();
+        // SAFETY: the name is a NUL-terminated literal; `oldp` points to a `c_int` and `oldlenp` to
+        // its size, so the kernel writes no more than that one integer (and its length back); no
+        // new value is set (`newp` null, `newlen` 0).
+        let read = unsafe {
+            libc::sysctlbyname(
                 c"kern.maxfilesperproc".as_ptr(),
-                &mut open_max as *mut _ as *mut libc::c_void,
+                (&raw mut open_max).cast::<libc::c_void>(),
                 &mut size,
                 std::ptr::null_mut(),
                 0,
-            ) == 0
-                && open_max > 0
-            {
-                rlim.rlim_cur = open_max as libc::rlim_t;
-                if libc::setrlimit(libc::RLIMIT_NOFILE, &rlim) == 0 {
-                    return;
-                }
+            )
+        };
+        if read == 0 && open_max > 0 {
+            rlim.rlim_cur = open_max as libc::rlim_t;
+            // SAFETY: as above, `rlim` is an initialized `rlimit`, only read.
+            if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &rlim) } == 0 {
+                return;
             }
         }
-        eprintln!("setrlimit(RLIMIT_NOFILE) failed: {}", std::io::Error::last_os_error());
     }
+    eprintln!("setrlimit(RLIMIT_NOFILE) failed: {}", io::Error::last_os_error());
 }
 
 /// Open the root of a Unix scan, first raising the process's descriptor limit for the scan (see
@@ -172,6 +177,8 @@ impl DirJob<UnixDir> {
             UnixDir::Root(fd) => return Some(Arc::clone(fd)),
             UnixDir::Child(parent, name) => (parent, name),
         };
+        // SAFETY: `parent` is an open descriptor, kept open by the `Arc` held for the call, and
+        // `name` a NUL-terminated `CString` that outlives it; openat takes no other pointer.
         let fd = unsafe {
             libc::openat(
                 parent.as_raw_fd(),
@@ -180,6 +187,8 @@ impl DirJob<UnixDir> {
             )
         };
         if fd >= 0 {
+            // SAFETY: openat just returned this descriptor, open and owned by nothing else, so the
+            // `OwnedFd` is its only owner and the only one to close it.
             return Some(Arc::new(unsafe { OwnedFd::from_raw_fd(fd) }));
         }
         sink.entry_failed(&std::io::Error::last_os_error(), "can't open it");
