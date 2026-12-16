@@ -173,6 +173,19 @@ async fn filter_by_min_size(page: &playwright_rs::Page) {
     assert_ne!(initial, filtered, "size filter should change the treemap");
 }
 
+/// Stepping the size filter with its arrow keys sends the filter once the stepping pauses, not at
+/// every step: a number field fires `change` for each step, which isn't the field being committed.
+async fn filter_size_steps_send_once(page: &playwright_rs::Page) {
+    let min = page.locator("#filter-min");
+    min.focus().await.unwrap();
+    let before = layout_seq(page).await;
+    for _ in 0..5 {
+        min.press("ArrowUp", None).await.unwrap();
+    }
+    wait_for_layout_after(page, before).await;
+    assert_no_layout_after(page, before + 1, "each step of the size filter sent a filter").await;
+}
+
 async fn hover_shows_tooltip(page: &playwright_rs::Page) {
     let tooltip = page.locator("#tooltip");
     let display = tooltip
@@ -486,6 +499,7 @@ browser_tests! {
     filter_ext => filter_by_extension,
     filter_name => filter_by_name,
     filter_size => filter_by_min_size,
+    filter_size_steps => filter_size_steps_send_once,
     tooltip => hover_shows_tooltip,
     path_bar => hover_shows_path_bar,
     hover_position => hover_hits_rect_under_cursor,

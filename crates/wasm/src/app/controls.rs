@@ -45,9 +45,16 @@ impl TreemapApp {
             &chrome.filter_min_input,
         ] {
             // While typing, once the typing pauses; at once when the field is committed (Enter, or
-            // leaving it), which is a send the debounce would only have held back.
+            // leaving it), which is a send the debounce would only have held back. Not on `change`:
+            // a number field fires that for every step of its arrow keys and spin buttons too.
             listen(input, "input", |app, _: Event| app.schedule_filter_send())?;
-            listen(input, "change", |app, _: Event| app.send_filter_now())?;
+            listen(input, "keydown", |app, event: web_sys::KeyboardEvent| {
+                if event.key() != "Enter" || event.is_composing() {
+                    return Ok(());
+                }
+                app.flush_filter_send()
+            })?;
+            listen(input, "blur", |app, _: Event| app.flush_filter_send())?;
         }
         listen(&chrome.filter_min_unit_select, "change", |app, _: Event| {
             app.send_filter_now()
@@ -84,6 +91,14 @@ impl TreemapApp {
             300,
         )?;
         self.session.filter_timer_id = Some(id);
+        Ok(())
+    }
+
+    /// Make the debounced filter send now, if one is pending.
+    fn flush_filter_send(&mut self) -> Result<(), JsValue> {
+        if self.session.filter_timer_id.is_some() {
+            self.send_filter_now()?;
+        }
         Ok(())
     }
 
