@@ -10,13 +10,13 @@
     <body>
         <div id="treemap-view" class="hidden">
         <div id="breadcrumb-bar">
-            <div id="crumbs"></div>
-            <span id="status">Connecting...</span>
+            <nav id="crumbs" aria-label="Breadcrumb"></nav>
+            <span id="status" role="status">Connecting...</span>
             <button id="start" class="action-button hidden">Start Scan</button>
         </div>
         <div id="toolbar">
             <div class="toolbar-group">
-                <label>Depth</label>
+                <label for="depth">Depth</label>
                 <select id="depth">
                     <option>1</option>
                     <option>2</option>
@@ -31,20 +31,20 @@
                 </select>
             </div>
             <div class="toolbar-group">
-                <label>Color</label>
+                <label for="color-mode">Color</label>
                 <select id="color-mode">
                     <option value="0">Type</option>
                     <option value="1">Age</option>
                 </select>
             </div>
             <div class="toolbar-group">
-                <label>Ext</label>
+                <label for="filter-ext">Ext</label>
                 <input type="text" id="filter-ext" placeholder="e.g. mp4,jpg" />
-                <label>Name</label>
+                <label for="filter-name">Name</label>
                 <input type="text" id="filter-name" placeholder="search..." />
-                <label>Min</label>
+                <label for="filter-min">Min</label>
                 <input type="number" id="filter-min" placeholder="0" min="0" />
-                <select id="filter-min-unit">
+                <select id="filter-min-unit" aria-label="Minimum size unit">
                     <option value="1">B</option>
                     <option value="1024">KiB</option>
                     <option value="1048576" selected>MiB</option>
@@ -55,7 +55,7 @@
             <button id="rescan" class="hidden">Rescan</button>
             <button id="change" class="hidden">Change</button>
         </div>
-        <canvas id="treemap"></canvas>
+        <canvas id="treemap" role="img" aria-label="Treemap" tabindex="0"></canvas>
         <div id="path-bar">
             <span id="path-text"></span>
             <span id="path-size"></span>

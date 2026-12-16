@@ -1,6 +1,7 @@
 use super::dom::{delegated_attribute, listen, log_error, set_hidden, with_app};
 use super::network::fetch_volumes;
 use super::*;
+use crate::logic::treemap_label;
 
 impl TreemapApp {
     pub(super) fn install_event_listeners(&self) -> Result<(), JsValue> {
@@ -13,6 +14,14 @@ impl TreemapApp {
         listen(canvas, "contextmenu", |app, event: MouseEvent| {
             event.prevent_default();
             app.handle_context_menu(event)
+        })?;
+        // The keyboard's way out of a folder, as clicking its parent's crumb is the pointer's.
+        listen(canvas, "keydown", |app, event: web_sys::KeyboardEvent| {
+            if !matches!(event.key().as_str(), "Escape" | "Backspace") {
+                return Ok(());
+            }
+            event.prevent_default();
+            app.navigate_up()
         })?;
         listen(&self.window, "resize", |app, _: Event| app.handle_resize())?;
 
@@ -120,27 +129,47 @@ impl TreemapApp {
         })
     }
 
+    /// The breadcrumb of the folder in view: a button for each folder from the root down to it,
+    /// which zooms out to that folder, and the canvas's accessible name, which says where it is.
     pub(super) fn build_breadcrumb(&mut self) -> Result<(), JsValue> {
         if self.view.rendered_breadcrumb == self.view.breadcrumb {
             return Ok(());
         }
-        self.chrome.breadcrumb_bar.set_inner_html("");
+        let bar = &self.chrome.breadcrumb_bar;
+        // Rebuilding removes the crumb a keyboard user just pressed, and the focus with it, which
+        // would go back to the top of the page: it goes to the new current crumb instead.
+        let had_focus = self
+            .document
+            .active_element()
+            .is_some_and(|element| bar.contains(Some(element.as_ref())));
+        bar.set_text_content(None);
+        let mut current = None;
         for (index, entry) in self.view.breadcrumb.iter().enumerate() {
             if index > 0 {
                 let separator = self.document.create_element("span")?;
                 separator.set_class_name("separator");
+                separator.set_attribute("aria-hidden", "true")?;
                 separator.set_text_content(Some("/"));
-                self.chrome.breadcrumb_bar.append_child(&separator)?;
+                bar.append_child(&separator)?;
             }
-            let span = self.document.create_element("span")?;
-            span.set_text_content(Some(&entry.name));
+            let crumb = self.document.create_element("button")?;
+            crumb.set_attribute("type", "button")?;
+            crumb.set_text_content(Some(&entry.name));
             if index + 1 == self.view.breadcrumb.len() {
-                span.set_class_name("current");
+                crumb.set_class_name("current");
+                crumb.set_attribute("aria-current", "page")?;
             } else {
-                span.set_attribute("data-breadcrumb-index", &index.to_string())?;
+                crumb.set_attribute("data-breadcrumb-index", &index.to_string())?;
             }
-            self.chrome.breadcrumb_bar.append_child(&span)?;
+            bar.append_child(&crumb)?;
+            current = Some(crumb);
         }
+        if had_focus && let Some(current) = current {
+            current.unchecked_into::<HtmlElement>().focus()?;
+        }
+        self.surface
+            .canvas
+            .set_attribute("aria-label", &treemap_label(&self.view.breadcrumb, self.view.separator))?;
         self.view.rendered_breadcrumb = self.view.breadcrumb.clone();
         self.scroll_breadcrumb_to_end();
         Ok(())
@@ -167,6 +196,14 @@ impl TreemapApp {
         self.begin_navigation(ClientMessage::Navigate {
             id: self.view.breadcrumb[index].id,
         })
+    }
+
+    /// Zoom out to the parent of the folder in view, as its crumb does; nothing at the root.
+    pub(super) fn navigate_up(&mut self) -> Result<(), JsValue> {
+        match self.view.breadcrumb.len().checked_sub(2) {
+            Some(parent) => self.handle_breadcrumb_click(parent),
+            None => Ok(()),
+        }
     }
 
     pub(super) fn show_picker(&mut self) -> Result<(), JsValue> {

@@ -52,6 +52,16 @@ pub(crate) fn join_path(parts: &[&str], separator: char) -> String {
     path
 }
 
+/// The treemap canvas's accessible name: the folder it shows, as the breadcrumb names it, so a
+/// screen reader says where the view is after each zoom.
+pub(crate) fn treemap_label(breadcrumb: &[BreadcrumbEntry], separator: char) -> String {
+    if breadcrumb.is_empty() {
+        return "Treemap".into();
+    }
+    let names: Vec<&str> = breadcrumb.iter().map(|entry| entry.name.as_str()).collect();
+    format!("Treemap of {}", join_path(&names, separator))
+}
+
 /// A laid-out rect ready to draw: geometry (in f64 layout space) plus the colours derived from its
 /// hue. This is the single rect representation used throughout the client.
 #[derive(Clone, Debug, PartialEq)]
@@ -515,5 +525,21 @@ mod tests {
 
         assert_eq!(interpolated[2].id, 2);
         assert_eq!(interpolated[2].w, 25.0);
+    }
+
+    #[test]
+    fn treemap_label_names_the_folder_in_view() {
+        assert_eq!(treemap_label(&[], '/'), "Treemap");
+        let breadcrumb = [
+            BreadcrumbEntry {
+                id: 1,
+                name: "/".into(),
+            },
+            BreadcrumbEntry {
+                id: 2,
+                name: "usr".into(),
+            },
+        ];
+        assert_eq!(treemap_label(&breadcrumb, '/'), "Treemap of /usr");
     }
 }

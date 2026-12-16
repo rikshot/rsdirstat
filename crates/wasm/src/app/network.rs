@@ -32,7 +32,9 @@ impl TreemapApp {
             100,
         )?;
         self.session.scan_timer_id = Some(id);
-        Ok(())
+        // The status is a live region, which a screen reader reads out as it changes: busy, it
+        // waits for the scan's summary rather than reading out the time ten times a second.
+        self.chrome.status_element.set_attribute("aria-busy", "true")
     }
 
     pub(super) fn show_scan_time(&mut self) -> Result<(), JsValue> {
@@ -43,10 +45,11 @@ impl TreemapApp {
         Ok(())
     }
 
-    pub(super) fn stop_scan_timer(&mut self) {
+    pub(super) fn stop_scan_timer(&mut self) -> Result<(), JsValue> {
         if let Some(id) = self.session.scan_timer_id.take() {
             self.window.clear_interval_with_handle(id);
         }
+        self.chrome.status_element.remove_attribute("aria-busy")
     }
 
     pub(super) fn connect(&mut self) -> Result<(), JsValue> {
@@ -148,7 +151,7 @@ impl TreemapApp {
                 self.view.pending_old_rects = None;
                 self.clear_hover()?;
                 self.redraw(true)?;
-                self.stop_scan_timer();
+                self.stop_scan_timer()?;
                 self.start_scan_timer()?;
                 self.build_breadcrumb()?;
                 // Both until the scan is done: the server takes neither a rescan nor a new path
@@ -175,7 +178,7 @@ impl TreemapApp {
     pub(super) fn handle_ws_close(&mut self) -> Result<(), JsValue> {
         // Stop the scan timer first: otherwise its 100ms interval keeps overwriting the status with
         // "Scanning... Ns" right after we set the disconnected message, and the two fight forever.
-        self.stop_scan_timer();
+        self.stop_scan_timer()?;
         self.session.ws = None;
 
         // Give up after a bounded number of attempts so a permanently-gone server (it self-exits a
@@ -227,7 +230,7 @@ impl TreemapApp {
             // The server's clock, so a tab that joined mid-scan counts from the scan's start.
             self.session.scan_start_time = self.now() - f64::from(payload.scan_ms);
         } else {
-            self.stop_scan_timer();
+            self.stop_scan_timer()?;
             let seconds = f64::from(payload.scan_ms) / 1000.0;
             self.chrome.status_element.set_text_content(Some(&scan_summary(
                 payload.dir_count,

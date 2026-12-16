@@ -333,7 +333,7 @@ async fn breadcrumb_click_navigates_back(page: &playwright_rs::Page) {
     let deep_text = text(page, "#crumbs").await;
 
     let before = layout_seq(page).await;
-    page.locator("#crumbs span:first-child").click(None).await.unwrap();
+    page.locator("#crumbs button:first-child").click(None).await.unwrap();
     wait_for_layout_after(page, before).await;
 
     let back_text = text(page, "#crumbs").await;
