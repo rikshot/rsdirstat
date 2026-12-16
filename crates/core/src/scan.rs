@@ -6,6 +6,7 @@
 use std::any::Any;
 use std::borrow::Cow;
 use std::fmt::Display;
+use std::hash::BuildHasherDefault;
 use std::io::{self, ErrorKind};
 use std::num::NonZeroUsize;
 use std::panic::{self, AssertUnwindSafe};
@@ -17,6 +18,13 @@ use std::thread;
 use std::time::Duration;
 
 use dashmap::DashSet;
+
+use crate::tree::NodeIdHasher;
+
+/// A set of node ids shared by the workers. Hashed as a `NodeMap`'s keys are, by passing the id
+/// through: [`node_id`] has already mixed its bits, and SipHash on every directory and hardlink
+/// found would be work for nothing.
+type NodeSet = DashSet<u64, BuildHasherDefault<NodeIdHasher>>;
 
 /// What a scan reports, in order: `ScanStart`, then the entries, then `ScanDone`. In-process only;
 /// nothing here goes over the wire.
@@ -427,8 +435,8 @@ where
     let shared = Arc::new(Shared {
         queue: WorkQueue::new(cancel),
         tx: RwLock::new(Some(tx)),
-        visited_dirs: DashSet::from_iter([root.id]),
-        visited_files: DashSet::new(),
+        visited_dirs: NodeSet::from_iter([root.id]),
+        visited_files: NodeSet::default(),
         failed: AtomicBool::new(false),
     });
     shared.queue.push(vec![root]);
@@ -497,9 +505,9 @@ struct Shared<H> {
     tx: RwLock<Option<Sender<ScanEvent>>>,
     /// Directories already queued, so one reachable under two names (a bind mount, a firmlink) is
     /// read once.
-    visited_dirs: DashSet<u64>,
+    visited_dirs: NodeSet,
     /// Files with several names (hardlinks), counted under the first name seen.
-    visited_files: DashSet<u64>,
+    visited_files: NodeSet,
     /// Whether a directory couldn't be read in full (see `DirSink::list_failed`).
     failed: AtomicBool,
 }
@@ -589,8 +597,8 @@ impl<H> DirSink<'_, H> {
         )
     }
 
-    /// The subdirectory `name` to read, through `handle`. One already reached under another name is
-    /// skipped (and `handle` dropped).
+    /// The subdirectory `name` to read, through `handle`; `id` is its [`node_id`]. One already
+    /// reached under another name is skipped (and `handle` dropped).
     pub fn dir(&mut self, id: u64, name: &str, handle: H) {
         self.count_entry();
         if self.shared.visited_dirs.insert(id) {
@@ -604,9 +612,9 @@ impl<H> DirSink<'_, H> {
         }
     }
 
-    /// A file of `size` bytes, modified at `mtime` (Unix seconds). Pass its identity as `hardlink`
-    /// when it has other names (a link count above 1): it is then counted under the first name
-    /// seen, as `du` does.
+    /// A file of `size` bytes, modified at `mtime` (Unix seconds). Pass its identity (a [`node_id`])
+    /// as `hardlink` when it has other names (a link count above 1): it is then counted under the
+    /// first name seen, as `du` does.
     pub fn file(&mut self, name: impl Into<String>, size: u64, mtime: i64, hardlink: Option<u64>) {
         self.count_entry();
         // A second name counts under whichever of its directories a worker happened to reach first.
@@ -1439,8 +1447,8 @@ mod tests {
         Shared {
             queue: queue(),
             tx: RwLock::new(None),
-            visited_dirs: DashSet::new(),
-            visited_files: DashSet::new(),
+            visited_dirs: NodeSet::default(),
+            visited_files: NodeSet::default(),
             failed: AtomicBool::new(false),
         }
     }
