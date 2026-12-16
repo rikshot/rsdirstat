@@ -62,6 +62,17 @@ pub(crate) fn treemap_label(breadcrumb: &[BreadcrumbEntry], separator: char) -> 
     format!("Treemap of {}", join_path(&names, separator))
 }
 
+/// The font size, in px, of a file's name in a rect with `available_width` × `available_height`
+/// inside its padding, or `None` if the rect has no room for a label. As large as lets a name of
+/// `name_chars` characters fit across and fill under half the height, within 9 to 14px.
+pub(crate) fn leaf_font_size(available_width: f64, available_height: f64, name_chars: usize) -> Option<i32> {
+    if available_width <= 28.0 || available_height <= 13.0 {
+        return None;
+    }
+    let fit = (available_width / (name_chars.max(1) as f64 * 0.6)).min(available_height * 0.45);
+    Some(fit.clamp(9.0, 14.0).round() as i32)
+}
+
 /// A laid-out rect ready to draw: geometry (in f64 layout space) plus the colours derived from its
 /// hue. This is the single rect representation used throughout the client.
 #[derive(Clone, Debug, PartialEq)]
@@ -652,5 +663,19 @@ mod tests {
             },
         ];
         assert_eq!(treemap_label(&breadcrumb, '/'), "Treemap of /usr");
+    }
+
+    #[test]
+    fn leaf_font_size_fits_the_name_within_bounds() {
+        assert_eq!(leaf_font_size(28.0, 100.0, 3), None, "too narrow");
+        assert_eq!(leaf_font_size(100.0, 13.0, 3), None, "too low");
+        assert_eq!(leaf_font_size(300.0, 300.0, 3), Some(14), "at most 14px");
+        assert_eq!(leaf_font_size(30.0, 300.0, 40), Some(9), "at least 9px");
+        // 120px for 10 characters is 20px each across, but 24px high allows 10.8px.
+        assert_eq!(leaf_font_size(120.0, 24.0, 10), Some(11));
+        // 66px for 10 characters is 11px each.
+        assert_eq!(leaf_font_size(66.0, 100.0, 10), Some(11));
+        // An empty name counts as one character.
+        assert_eq!(leaf_font_size(100.0, 100.0, 0), Some(14));
     }
 }
