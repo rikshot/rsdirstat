@@ -482,7 +482,7 @@ fn update_tab(state: &AppState, view: &mut ViewConfig) -> (Option<Bytes>, Option
     };
     let layout = layout::compute_layout(&tree, view_root, vw, vh, &config, &mut view.filtered);
     let breadcrumb = tree.breadcrumb(view_root);
-    let dir_count = tree.nodes().len() as u32;
+    let dir_count = u32::try_from(tree.nodes().len()).unwrap_or(u32::MAX);
     let partial = scan_done && !tree.is_complete();
     drop(tree);
 
