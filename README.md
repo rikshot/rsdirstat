@@ -14,7 +14,8 @@ Fast, cross-platform disk usage analyzer with an interactive treemap GUI.
 
 - **Multi-threaded scanning** using platform-native APIs for maximum speed
   - macOS: `getattrlistbulk` for batch directory + metadata reads
-  - Linux: `getdents64` + `statx` via raw syscalls
+  - Linux: `getdents64` + `statx` via raw syscalls, so it needs kernel 4.11 or later, the first
+    with `statx`
   - Windows: `GetFileInformationByHandleEx(FileIdBothDirectoryInfo)`; scanning a whole NTFS drive
     as administrator, it reads the drive's file index (the MFT) straight off the disk instead,
     several times faster
