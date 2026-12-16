@@ -1510,7 +1510,7 @@ dependencies = [
  "libc",
  "mimalloc",
  "open",
- "parking_lot 0.12.5",
+ "parking_lot 0.13.0",
  "playwright-rs",
  "rsdirstat-core",
  "rsdirstat-linux",

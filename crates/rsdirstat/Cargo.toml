@@ -35,7 +35,7 @@ getrandom = "0.4"
 mimalloc = "0.1"
 # On Windows, open the browser with ShellExecuteExW rather than by starting PowerShell.
 open = { version = "5", features = ["shellexecute-on-windows"] }
-parking_lot = "0.12"
+parking_lot = "0.13"
 # `deterministic-timestamps`: nothing reads the bundle's file times, and without them the binary
 # doesn't change with every `trunk build`.
 rust-embed = { version = "8", features = ["mime-guess", "deterministic-timestamps"] }
