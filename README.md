@@ -56,9 +56,12 @@ Or download an archive for your platform directly from the
 ### With Cargo
 
 ```sh
-cargo binstall rsdirstat   # fetches the prebuilt binaries from the GitHub release
-cargo install rsdirstat    # compiles from source (requires Rust 1.89+, edition 2024)
+cargo binstall rsdirstat           # fetches the prebuilt binaries from the GitHub release
+cargo install --locked rsdirstat   # compiles from source (requires Rust 1.89+, edition 2024)
 ```
+
+`--locked` builds with the dependency versions in the published `Cargo.lock`, the ones the
+release was tested with, rather than the newest each dependency allows.
 
 Every method installs two binaries: **`rsdirstat`** (the GUI server, with the web frontend
 embedded — a single self-contained binary, no extra files needed) and **`rsdirstat-cli`**
