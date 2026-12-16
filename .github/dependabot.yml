@@ -36,3 +36,9 @@ updates:
       cargo-minor-and-patch:
         patterns: ["*"]
         update-types: [minor, patch]
+    # Dependabot doesn't read rust-version, so the versions that need a newer Rust than the
+    # workspace's (1.89) are left out here, for as long as it stays there.
+    ignore:
+      # 0.13 needs Rust 1.95.
+      - dependency-name: parking_lot
+        versions: [">= 0.13"]
