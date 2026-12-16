@@ -724,9 +724,13 @@ fn server_names_the_address_it_cannot_listen_on() {
     );
 }
 
-/// A TCP connection to the server.
+/// A TCP connection to the server. Reads give up after 10 seconds, so a server that never answers,
+/// or keeps a connection open it should have closed, fails the test that reads rather than hanging
+/// it until nextest's own timeout, which says nothing about why.
 fn connect(server: &TestServer) -> TcpStream {
-    TcpStream::connect(("127.0.0.1", server.port())).unwrap()
+    let stream = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream
 }
 
 /// Ask for the WebSocket a tab holds, with the session's cookie and `headers` (an `Origin`, say)
