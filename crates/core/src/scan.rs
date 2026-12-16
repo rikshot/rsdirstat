@@ -365,8 +365,25 @@ pub struct DirJob<H> {
     pub name: String,
     id: u64,
     parent_id: u64,
-    /// Full path, for reporting a directory that is stuck or can't be read.
-    path: String,
+    /// The full path of the directory it was found in, shared with its siblings: its own is built
+    /// from it only once a worker takes it (see `write_path`), rather than for every subdirectory
+    /// found. For the root, its own.
+    base: Arc<str>,
+}
+
+impl<H> DirJob<H> {
+    /// Put the directory's full path in `path`, in place of what it held. For reporting a directory
+    /// that is stuck or can't be read; the platforms open directories through their own handles.
+    fn write_path(&self, path: &mut String) {
+        path.clear();
+        if self.parent_id == 0 {
+            path.push_str(&self.base);
+        } else {
+            path.push_str(self.base.trim_end_matches(MAIN_SEPARATOR));
+            path.push(MAIN_SEPARATOR);
+            path.push_str(&self.name);
+        }
+    }
 }
 
 /// How a scan ended, as `ScanDone` reports it.
@@ -436,9 +453,7 @@ where
         name: root_name(&root),
         id,
         parent_id: 0,
-        // For reports of a directory that is stuck or can't be read; the platforms open
-        // directories through their own handles.
-        path: root.display().to_string(),
+        base: root.display().to_string().into(),
     };
     let shared = Arc::new(Shared {
         queue: WorkQueue::new(cancel),
@@ -526,12 +541,16 @@ where
 {
     let mut buffer = Box::new(ReadBuffer([0; READ_BUFFER_SIZE]));
     let buffer = &mut buffer.0;
+    // The path of the directory being read, its buffer reused from one to the next.
+    let mut path = String::new();
     while let Some(job) = shared.queue.take() {
-        active.lock().unwrap().clone_from(&job.path);
+        job.write_path(&mut path);
+        active.lock().unwrap().clone_from(&path);
         let mut sink = DirSink {
             shared,
             dir_id: job.id,
-            dir_path: &job.path,
+            dir_path: &path,
+            children_base: None,
             root: job.parent_id == 0,
             files: DirFiles::default(),
             children: Vec::new(),
@@ -585,6 +604,9 @@ pub struct DirSink<'a, H> {
     shared: &'a Shared<H>,
     dir_id: u64,
     dir_path: &'a str,
+    /// `dir_path`, shared as its subdirectories' `DirJob::base`: made when the first is found, so
+    /// a directory without any, as most are, allocates nothing for it.
+    children_base: Option<Arc<str>>,
     /// Whether this is the scan's root, which is never left out: a scan without it has nothing to
     /// show.
     root: bool,
@@ -598,12 +620,11 @@ pub struct DirSink<'a, H> {
 }
 
 impl<H> DirSink<'_, H> {
-    /// The full path of the entry `name` in this directory.
-    fn child_path(&self, name: &str) -> String {
-        format!(
-            "{}{MAIN_SEPARATOR}{name}",
-            self.dir_path.trim_end_matches(MAIN_SEPARATOR)
-        )
+    /// The full path of the directory being read, as the scan has it: on Windows verbatim (`\\?\`),
+    /// which [`plain_path`] turns into the one to show. For saying which directory something is
+    /// about; the platforms open directories through their handles, not by path.
+    pub fn path(&self) -> &Path {
+        Path::new(self.dir_path)
     }
 
     /// The subdirectory `name` to read, through `handle`; `id` is its [`node_id`]. One already
@@ -611,12 +632,13 @@ impl<H> DirSink<'_, H> {
     pub fn dir(&mut self, id: u64, name: &str, handle: H) {
         self.count_entry();
         if self.shared.visited_dirs.insert(id) {
+            let base = self.children_base.get_or_insert_with(|| self.dir_path.into());
             self.children.push(DirJob {
                 handle,
                 id,
                 parent_id: self.dir_id,
                 name: name.to_owned(),
-                path: self.child_path(name),
+                base: Arc::clone(base),
             });
         }
     }
@@ -1493,6 +1515,7 @@ mod tests {
             shared,
             dir_id: 2,
             dir_path,
+            children_base: None,
             root: false,
             files: DirFiles::default(),
             children: Vec::new(),
@@ -1556,15 +1579,49 @@ mod tests {
 
     #[test]
     fn child_paths_join_with_one_separator() {
-        let shared = shared();
         let sep = MAIN_SEPARATOR;
         for (dir, expected) in [
             (format!("{sep}"), format!("{sep}name")),
             (format!("{sep}a"), format!("{sep}a{sep}name")),
             (format!("C:{sep}"), format!("C:{sep}name")),
         ] {
-            assert_eq!(sink(&shared, &dir).child_path("name"), expected);
+            let shared = shared();
+            let mut sink = sink(&shared, &dir);
+            assert_eq!(sink.path(), Path::new(&dir));
+            sink.dir(3, "name", ());
+            let mut path = String::from("what the buffer held before");
+            sink.children[0].write_path(&mut path);
+            assert_eq!(path, expected);
         }
+    }
+
+    /// Siblings share their parent's path rather than each holding a copy, and a directory without
+    /// subdirectories makes none.
+    #[test]
+    fn siblings_share_their_parents_path() {
+        let shared = shared();
+        let mut sink = sink(&shared, "/a");
+        sink.file("f", 1, 0, None);
+        assert!(sink.children_base.is_none());
+        sink.dir(3, "b", ());
+        sink.dir(4, "c", ());
+        let [b, c] = &sink.children[..] else { panic!() };
+        assert!(Arc::ptr_eq(&b.base, &c.base));
+    }
+
+    /// The root's path is its own, not its name joined onto it.
+    #[test]
+    fn the_roots_path_is_the_scan_root() {
+        let root = DirJob {
+            handle: (),
+            name: "projects".into(),
+            id: 1,
+            parent_id: 0,
+            base: "/home/user/projects".into(),
+        };
+        let mut path = String::new();
+        root.write_path(&mut path);
+        assert_eq!(path, "/home/user/projects");
     }
 
     /// One read from the OS can return tens of thousands of entries, each needing a syscall of its
