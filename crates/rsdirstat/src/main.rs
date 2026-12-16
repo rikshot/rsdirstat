@@ -967,7 +967,11 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
     // drive's MFT takes seconds to read) is told it started, so it shows it running instead of a
     // blank page. Otherwise its first layout follows the viewport it sends on connecting, and shows
     // the scan without being told it started.
-    let (waiting, scan) = {
+    //
+    // Off the async workers, as every wait for the tree's lock here is: a scan's relay holds it
+    // while it applies a batch of events, and through the totals of the whole tree as the scan
+    // ends, which take a while for millions of folders.
+    let (waiting, scan) = tokio::task::block_in_place(|| {
         let tree = state.scan.tree.read();
         let message = |message: wire::ServerMessage| Some(Message::Binary(message.encode().into()));
         let waiting = match *state.scan.phase.lock() {
@@ -977,7 +981,7 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
             ScanPhase::Running { .. } | ScanPhase::Done { .. } => None,
         };
         (waiting, tree.scans())
-    };
+    });
     if let Some(message) = waiting
         && socket.send(message).await.is_err()
     {
@@ -1044,19 +1048,25 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
     }
 }
 
-/// Reveal directory `dir_id`, or the file `name` inside it, in the platform file manager.
-fn reveal(state: &AppState, dir_id: u64, name: Option<&str>) {
-    let Some(mut path) = state.scan.tree.read().full_path(dir_id) else {
-        return;
-    };
-    if let Some(name) = name {
-        path.push(name);
-    }
-    // Waited for off the async workers (xdg-open can last as long as the file manager it opens),
-    // so the finished child is reaped instead of left a zombie for the life of the server.
-    if let Ok(mut child) = scanner::reveal::command(&path).spawn() {
-        std::thread::spawn(move || child.wait());
-    }
+/// Reveal directory `dir_id`, or the file `name` inside it, in the platform file manager. On the
+/// blocking pool, and not waited for: the path needs the tree's read lock, which a scan's relay can
+/// hold for a while (see `handle_ws`), and starting the file manager forks and execs.
+fn reveal(state: &Arc<AppState>, dir_id: u64, name: Option<String>) {
+    let state = Arc::clone(state);
+    tokio::task::spawn_blocking(move || {
+        let Some(mut path) = state.scan.tree.read().full_path(dir_id) else {
+            return;
+        };
+        if let Some(name) = name {
+            path.push(name);
+        }
+        // Waited for on a thread of its own (xdg-open can last as long as the file manager it
+        // opens), so the finished child is reaped instead of left a zombie for the life of the
+        // server, and shutdown, which waits for the blocking pool, doesn't wait for it.
+        if let Ok(mut child) = scanner::reveal::command(&path).spawn() {
+            std::thread::spawn(move || child.wait());
+        }
+    });
 }
 
 /// Set `slot` to `value`, returning whether that changed it. A page sends its toolbar's values
@@ -1098,7 +1108,7 @@ fn handle_client_message(state: &Arc<AppState>, view: &mut ViewConfig, data: &[u
             // `name` is attacker-controllable over the WS; only join a single, non-traversing
             // component so it can't escape the resolved directory with `..` or an absolute path.
             if is_safe_component(&name) {
-                reveal(state, dir_id, Some(&name));
+                reveal(state, dir_id, Some(name));
             }
             false
         }
