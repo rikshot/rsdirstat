@@ -357,8 +357,9 @@ async fn run_server(args: Args) -> Result<()> {
         ))
         .with_state(Arc::clone(&state))
         .layer(CompressionLayer::new())
-        .layer(axum::middleware::map_response(deny_framing))
-        .layer(axum::middleware::from_fn(require_loopback_host));
+        .layer(axum::middleware::from_fn(require_loopback_host))
+        // Outermost, so it covers `require_loopback_host`'s refusals too.
+        .layer(axum::middleware::map_response(security_headers));
 
     // Once there is a server to show it: a port that can't be had fails the start before any scan.
     if !wait {
@@ -696,11 +697,14 @@ async fn static_handler(uri: Uri) -> Response {
     }
 }
 
-/// The page's Content-Security-Policy. Scripts only from this server: the bundle, trunk's inline
-/// loader (allowed by its hash, so no other inline script runs) and the WebAssembly the bundle
-/// compiles; styles only from its stylesheet; no plugins, `<base>` or form posts; never in a frame
-/// (see `deny_framing`). Defence in depth: should markup ever get into the page, it can't run
-/// anything. Taken from the page being served, so it holds for whatever `trunk build` put in it.
+/// The page's Content-Security-Policy. Everything only from this server (`default-src`): its
+/// connections (the API, the WebSocket), and whatever else a page could load, images, fonts,
+/// frames, workers, of which it needs none. Scripts: the bundle, trunk's inline loader (allowed by
+/// its hash, so no other inline script runs) and the WebAssembly the bundle compiles; styles only
+/// from its stylesheet; no plugins, `<base>` or form posts; never in a frame (see
+/// `security_headers`). Defence in depth: should markup ever get into the page, it can't run
+/// anything, nor send anything elsewhere. Taken from the page being served, so it holds for
+/// whatever `trunk build` put in it.
 fn page_policy(html: &str) -> String {
     use sha2::Digest as _;
     let mut script_src = String::from("'self' 'wasm-unsafe-eval'");
@@ -711,8 +715,8 @@ fn page_policy(html: &str) -> String {
         script_src.push_str(&format!(" 'sha256-{hash}'"));
     }
     format!(
-        "script-src {script_src}; style-src 'self'; object-src 'none'; base-uri 'none'; \
-         form-action 'none'; frame-ancestors 'none'"
+        "default-src 'self'; script-src {script_src}; style-src 'self'; object-src 'none'; \
+         base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
     )
 }
 
@@ -755,12 +759,16 @@ async fn require_loopback_host(request: axum::extract::Request, next: axum::midd
     next.run(request).await
 }
 
-/// Never shown in another site's frame: there the user's clicks on what looks like that site could
-/// be on this page instead (clickjacking), starting a scan or revealing a path. The page's own
-/// policy (`page_policy`) says so already.
-async fn deny_framing(mut response: Response) -> Response {
+/// What every response says, whatever answered it, a refusal too. Never shown in another site's
+/// frame: there the user's clicks on what looks like that site could be on this page instead
+/// (clickjacking), starting a scan or revealing a path; the page's own policy (`page_policy`) says
+/// so already. And never sniffed: a response is only what its `Content-Type` says, so a browser
+/// never takes the volume list, or an error's text, for a script or a page because of what's in
+/// them (names of folders and volumes, which anyone can pick).
+async fn security_headers(mut response: Response) -> Response {
     let headers = response.headers_mut();
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers
         .entry(header::CONTENT_SECURITY_POLICY)
         .or_insert(HeaderValue::from_static("frame-ancestors 'none'"));
@@ -1108,7 +1116,8 @@ mod tests {
         let policy = page_policy(html);
         assert_eq!(
             policy,
-            "script-src 'self' 'wasm-unsafe-eval' 'sha256-nmdLyQ6u69OUSoW4i7ADiAWaKqSloTkmbl/K96XORko='; \
+            "default-src 'self'; \
+             script-src 'self' 'wasm-unsafe-eval' 'sha256-nmdLyQ6u69OUSoW4i7ADiAWaKqSloTkmbl/K96XORko='; \
              style-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; \
              frame-ancestors 'none'"
         );

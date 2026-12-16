@@ -814,7 +814,7 @@ fn server_refuses_requests_for_another_host() {
         .find_map(|line| line.strip_prefix("content-security-policy: "))
         .unwrap_or_else(|| panic!("no content-security-policy: {page}"));
     assert!(
-        policy.starts_with("script-src 'self' 'wasm-unsafe-eval' 'sha256-"),
+        policy.starts_with("default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'sha256-"),
         "{policy}"
     );
     assert!(policy.ends_with("frame-ancestors 'none'"), "{policy}");
@@ -832,6 +832,14 @@ fn server_refuses_requests_for_another_host() {
     ] {
         assert_eq!(http_status(&server, "/volumes", Some(host), &[]), 403, "Host: {host}");
         assert_eq!(http_status(&server, "/", Some(host), &[]), 403, "Host: {host}");
+    }
+    // Every response is only what its type says it is, a refusal or a 404 too.
+    let refused = http_response(&server, "/", Some("attacker.example"), &[]);
+    let missing = http_response(&server, "/no-such-file", None, &[]);
+    for response in [&page, &volumes, &refused, &missing] {
+        let response = response.to_ascii_lowercase();
+        assert!(response.contains("x-content-type-options: nosniff\r\n"), "{response}");
+        assert!(response.contains("x-frame-options: deny\r\n"), "{response}");
     }
 }
 
