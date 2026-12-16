@@ -718,6 +718,25 @@ fn open_tab(server: &TestServer) -> TcpStream {
     stream
 }
 
+/// A tab's messages are a few KB at most. One longer than the protocol would ever take is refused as
+/// soon as its frame's header says how long it is, before the server reads, let alone buffers, it.
+#[test]
+fn server_refuses_an_oversized_websocket_message() {
+    let server = TestServer::start_picker();
+    let mut tab = open_tab(&server);
+    // A final binary frame, masked as a client's must be (by a key of 0, which leaves it as it is),
+    // with a 64-bit length a byte over the limit. Its payload is never sent.
+    let length = rsdirstat_protocol::MAX_CLIENT_MESSAGE as u64 + 1;
+    let mut header = vec![0x82, 0x80 | 127];
+    header.extend(length.to_be_bytes());
+    header.extend([0; 4]);
+    tab.write_all(&header).unwrap();
+    tab.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    // Whatever the server sent before (the picker message, a close frame), then the end.
+    let closed = tab.read_to_end(&mut Vec::new());
+    assert!(closed.is_ok(), "the server should close the connection: {closed:?}");
+}
+
 /// The server exits a few seconds after its last tab closes, but not when a tab reloads: that
 /// closes its connection and opens a new one within the grace period.
 #[test]

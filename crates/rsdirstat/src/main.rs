@@ -735,11 +735,17 @@ async fn deny_framing(mut response: Response) -> Response {
     response
 }
 
+/// Upgrade to the WebSocket a tab holds while it's open. A page's messages are a few KB at most, and
+/// the protocol refuses one that unpacks to more than about 1 MiB, so a longer message, or a frame of
+/// one, is refused as it arrives: the library's own limits (64 MiB a message, 16 MiB a frame) would
+/// buffer that much for each before `ClientMessage::decode` refused it.
 async fn ws_handler(
     ws: WebSocketUpgrade,
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
 ) -> Response {
-    ws.on_upgrade(move |socket| handle_ws(socket, state))
+    ws.max_message_size(wire::MAX_CLIENT_MESSAGE)
+        .max_frame_size(wire::MAX_CLIENT_MESSAGE)
+        .on_upgrade(move |socket| handle_ws(socket, state))
 }
 
 /// Refuse a request without the session (see `Session`): its cookie, or its token in the address,
