@@ -416,7 +416,8 @@ async fn run_cases(browser_name: &str) {
 }
 
 /// Run one case; whether it passed, which includes the page's Content-Security-Policy having
-/// blocked nothing. Its panic message is printed as usual.
+/// blocked nothing. A failure is printed with the case's name: the panic's own report names only
+/// the test, and every case of the browser runs in it, at once.
 async fn run_case(browser: &playwright_rs::Browser, browser_name: &str, case: &Case) -> bool {
     let fixture = case.fixture;
     // Creating the files and starting the server block, so off this thread, which runs every case.
@@ -429,23 +430,29 @@ async fn run_case(browser: &playwright_rs::Browser, browser_name: &str, case: &C
     .unwrap();
     let page = common::new_page(browser, 1280, 720).await;
     let label = common::trace_label(browser_name, case.name);
-    let passed = AssertUnwindSafe(common::with_trace_unit(&page, &label, async {
+    let outcome = AssertUnwindSafe(common::with_trace_unit(&page, &label, async {
         page.goto(&server.url, None).await.unwrap();
         wait_for_scan_done(&page).await;
         (case.run)(&page).await;
         common::assert_no_csp_violations(&page).await;
     }))
     .catch_unwind()
-    .await
-    .is_ok();
-    if !passed {
-        eprintln!("case {} failed in {browser_name}", case.name);
+    .await;
+    if let Err(payload) = &outcome {
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("(a panic without a message)");
+        eprintln!("case {} failed in {browser_name}: {message}", case.name);
     }
     if let Ok(context) = page.context() {
         let _ = context.close().await;
     }
-    drop((server, dir));
-    passed
+    // Stopping the server waits for it to exit, up to 10s, and removing the folder blocks too: off
+    // this thread, like starting them.
+    tokio::task::spawn_blocking(move || drop((server, dir))).await.unwrap();
+    outcome.is_ok()
 }
 
 /// The cross-browser suite: one test per browser, `e2e_<browser>` (CI selects them by the `e2e`
