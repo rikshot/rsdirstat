@@ -144,7 +144,7 @@ pub fn scan(
     }
     run_scan(scan, root, id, cancel, threads, move |dir, buffer, sink| {
         read_dir(dir, buffer, sink, volume_serial, options.cross_filesystems)
-    });
+    })?;
     Ok(())
 }
 

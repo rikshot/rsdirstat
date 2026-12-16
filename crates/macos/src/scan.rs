@@ -104,7 +104,7 @@ pub fn scan(
         cancel,
         threads,
         move |dir, buffer, sink| read_dir(dir, buffer, sink, root_dev, options.cross_filesystems),
-    );
+    )?;
     Ok(())
 }
 

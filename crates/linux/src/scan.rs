@@ -170,7 +170,7 @@ pub fn scan(
             .threads
             .map_or_else(|| cpu_count() * THREADS_PER_CPU, NonZeroUsize::get),
         move |dir, buffer, sink| read_dir(dir, buffer, sink, root_filesystem, crossing.as_ref()),
-    );
+    )?;
     Ok(())
 }
 

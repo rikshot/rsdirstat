@@ -382,12 +382,22 @@ pub enum ScanOutcome {
 /// scan stalls ([`STALL_TIMEOUT`]). `ScanDone` is sent last, and the channel is dropped on return,
 /// so the receiver's closes then. Workers are detached rather than joined so that one blocked in a
 /// syscall can't hold the scan open; whatever it finds afterwards is dropped.
-pub fn run_scan<H, F>(scan: Started, handle: H, id: u64, cancel: Arc<AtomicBool>, threads: usize, read_dir: F)
+///
+/// The scan goes on with fewer threads if the system won't start them all, and fails only if it
+/// won't start one: then the channel closes after `ScanStart` without a `ScanDone`.
+pub fn run_scan<H, F>(
+    scan: Started,
+    handle: H,
+    id: u64,
+    cancel: Arc<AtomicBool>,
+    threads: usize,
+    read_dir: F,
+) -> io::Result<()>
 where
     H: Send + 'static,
     F: Fn(&DirJob<H>, &mut [u8], &mut DirSink<'_, H>) + Send + Sync + 'static,
 {
-    run_scan_timed(scan, handle, id, cancel, threads, Timing::DEFAULT, read_dir);
+    run_scan_timed(scan, handle, id, cancel, threads, Timing::DEFAULT, read_dir)
 }
 
 /// [`run_scan`], stalling and polling as `timing` says.
@@ -399,7 +409,8 @@ pub(crate) fn run_scan_timed<H, F>(
     threads: usize,
     timing: Timing,
     read_dir: F,
-) where
+) -> io::Result<()>
+where
     H: Send + 'static,
     F: Fn(&DirJob<H>, &mut [u8], &mut DirSink<'_, H>) + Send + Sync + 'static,
 {
@@ -425,12 +436,16 @@ pub(crate) fn run_scan_timed<H, F>(
     let threads = threads.max(1);
     let active: Arc<[Mutex<String>]> = (0..threads).map(|_| Mutex::default()).collect();
     let read_dir = Arc::new(read_dir);
-    for worker_index in 0..threads {
+    // Named, so a panic's message, a debugger or a profiler says which thread is a scan's.
+    start_workers(threads, |index| {
         let shared = Arc::clone(&shared);
         let read_dir = Arc::clone(&read_dir);
         let active = Arc::clone(&active);
-        thread::spawn(move || run_worker(&shared, &*read_dir, &active[worker_index]));
-    }
+        thread::Builder::new()
+            .name(format!("scan-{index}"))
+            .spawn(move || run_worker(&shared, &*read_dir, &active[index]))
+            .map(drop)
+    })?;
 
     let outcome = match shared.queue.wait(timing, || {
         eprintln!("Stuck directories:");
@@ -454,6 +469,26 @@ pub(crate) fn run_scan_timed<H, F>(
     // hold on to no more than it needs.
     shared.visited_dirs.clear();
     shared.visited_files.clear();
+    Ok(())
+}
+
+/// Start `threads` workers with `spawn`, given each one's index, or as many as the system lets it:
+/// out of threads or memory, the scan goes on with those it has, and fails only without one.
+/// Returns how many it started.
+fn start_workers(threads: usize, mut spawn: impl FnMut(usize) -> io::Result<()>) -> io::Result<usize> {
+    for index in 0..threads {
+        if let Err(error) = spawn(index) {
+            if index == 0 {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("can't start a thread to scan with: {error}"),
+                ));
+            }
+            eprintln!("Scanning with {index} threads, not {threads}: can't start more: {error}");
+            return Ok(index);
+        }
+    }
+    Ok(threads)
 }
 
 struct Shared<H> {
@@ -1099,7 +1134,8 @@ mod tests {
             Arc::default(),
             4,
             fake_read_dir(Arc::clone(tree)),
-        );
+        )
+        .unwrap();
         let events: Vec<_> = rx.iter().collect();
         let Some(&ScanEvent::ScanDone { outcome }) = events.last() else {
             panic!("the last event must be ScanDone: {events:?}");
@@ -1188,7 +1224,8 @@ mod tests {
                 sink.file("a", 10, 0, None);
                 sink.list_failed(&io::Error::other("I/O error"), "listing it");
             },
-        );
+        )
+        .unwrap();
         let events: Vec<_> = rx.iter().collect();
         assert!(matches!(
             events.last(),
@@ -1202,6 +1239,27 @@ mod tests {
                 .any(|event| matches!(event, ScanEvent::Dir { files, .. } if files.len() == 1)),
             "what was read is still sent"
         );
+    }
+
+    /// A system that won't start every thread asked for scans with those it did start, and one that
+    /// won't start any fails the scan.
+    #[test]
+    fn a_scan_goes_on_with_the_threads_it_could_start() {
+        let refused = || io::Error::from(ErrorKind::WouldBlock);
+        let mut started = Vec::new();
+        let count = start_workers(4, |index| {
+            if index == 2 {
+                return Err(refused());
+            }
+            started.push(index);
+            Ok(())
+        });
+        assert_eq!(count.unwrap(), 2);
+        assert_eq!(started, [0, 1], "none tried after the first refused");
+
+        let error = start_workers(4, |_| Err(refused())).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::WouldBlock);
+        assert!(error.to_string().starts_with("can't start a thread"), "{error}");
     }
 
     /// A `read_dir` that panics doesn't take its worker with it: the scan goes on, on its one
@@ -1224,7 +1282,8 @@ mod tests {
                     panic!("an entry it didn't expect");
                 }
             },
-        );
+        )
+        .unwrap();
         let events: Vec<_> = rx.iter().collect();
         assert!(
             matches!(
@@ -1298,7 +1357,8 @@ mod tests {
             4,
             timing(STALL_TIMEOUT, Duration::from_millis(10)),
             read_dir,
-        );
+        )
+        .unwrap();
         assert!(started.elapsed() < PROMPTLY, "took {:?}", started.elapsed());
         // The channel closes with `ScanDone`, even though workers may still be inside directories.
         let events: Vec<_> = rx.iter().collect();
@@ -1349,7 +1409,8 @@ mod tests {
             2,
             timing(Duration::from_millis(100), Duration::from_millis(10)),
             read_dir,
-        );
+        )
+        .unwrap();
 
         unblock.send(()).unwrap();
         all_gone
