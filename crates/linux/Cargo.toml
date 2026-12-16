@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+readme.workspace = true
 description = "Linux filesystem scanner for rsdirstat (getdents64 + statx)"
 categories = ["filesystem", "os::linux-apis"]
 
