@@ -332,7 +332,9 @@ async fn run_server(args: Args) -> Result<()> {
     // server exposes full directory listings plus arbitrary-path scans, so there's no reason to
     // accept connections from other hosts on the network. Connections from this one need the
     // session's token.
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+        .await
+        .with_context(|| format!("can't listen on 127.0.0.1:{port}"))?;
     let actual_port = listener.local_addr()?.port();
     let state = Arc::new(AppState::new(phase, scan.into(), Session::new(actual_port)?));
 

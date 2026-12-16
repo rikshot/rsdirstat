@@ -1,7 +1,7 @@
 mod common;
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -692,6 +692,24 @@ fn server_stops_promptly_mid_scan() {
     assert!(
         took < Duration::from_secs(5),
         "server took {took:?} to exit after being stopped mid-scan"
+    );
+}
+
+/// A port that can't be had stops the server before it starts, with the address it couldn't listen
+/// on: with `--port`, the user's to fix.
+#[test]
+fn server_names_the_address_it_cannot_listen_on() {
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port().to_string();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_rsdirstat"))
+        .args(["--no-open", "--port", &port])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!("can't listen on 127.0.0.1:{port}")),
+        "{stderr}"
     );
 }
 
