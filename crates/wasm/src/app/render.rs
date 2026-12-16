@@ -1,5 +1,6 @@
 use super::dom::window_inner_size;
 use super::*;
+use crate::logic::Look;
 
 impl TreemapApp {
     pub(super) fn schedule_tick(&mut self) -> Result<(), JsValue> {
@@ -32,14 +33,17 @@ impl TreemapApp {
     }
 
     pub(super) fn render(&mut self) -> Result<(), JsValue> {
-        if let Some(zoom_anim) = &self.view.zoom_anim {
+        let now = self.now();
+        if let Some(zoom_anim) = &mut self.view.zoom_anim {
             self.surface.ctx.set_fill_style_str(BACKGROUND);
             self.surface
                 .ctx
                 .fill_rect(0.0, 0.0, self.surface.canvas_width, self.surface.canvas_height);
-            let progress = ((self.now() - zoom_anim.start_time) / ZOOM_DURATION).min(1.0);
-            let interpolated = zoom_anim.plan.interpolate(ease_out(progress));
-            draw_rects(&self.surface.ctx, &interpolated, false)?;
+            let progress = ((now - zoom_anim.start_time) / ZOOM_DURATION).min(1.0);
+            zoom_anim
+                .plan
+                .interpolate_into(ease_out(progress), &mut zoom_anim.frame);
+            draw_zoom_frame(&self.surface.ctx, &zoom_anim.plan, &zoom_anim.frame)?;
             // `tick` keeps scheduling frames while the animation is live.
             if progress >= 1.0 {
                 self.view.zoom_anim = None;
@@ -51,7 +55,7 @@ impl TreemapApp {
                 self.surface
                     .buffer_context
                     .fill_rect(0.0, 0.0, self.surface.canvas_width, self.surface.canvas_height);
-                draw_rects(&self.surface.buffer_context, &self.view.rects, true)?;
+                draw_rects(&self.surface.buffer_context, &self.view.rects)?;
                 self.view.buffer_dirty = false;
                 self.surface
                     .canvas
@@ -133,13 +137,20 @@ fn ease_out(progress: f64) -> f64 {
     1.0 - (1.0 - progress).powi(3)
 }
 
-fn inset_rect(rect: &RenderRect) -> (f64, f64, f64, f64) {
+/// The part of `bounds` a rect is drawn in: inside the `GAP` that separates it from its
+/// neighbours.
+fn inset(bounds: &Bounds) -> (f64, f64, f64, f64) {
     (
-        rect.x + GAP,
-        rect.y + GAP,
-        (rect.w - GAP * 2.0).max(0.0),
-        (rect.h - GAP * 2.0).max(0.0),
+        bounds.x + GAP,
+        bounds.y + GAP,
+        (bounds.w - GAP * 2.0).max(0.0),
+        (bounds.h - GAP * 2.0).max(0.0),
     )
+}
+
+/// Whether a rect is big enough to draw at all.
+fn is_drawn(bounds: &Bounds) -> bool {
+    bounds.w >= wire::MIN_DRAWN_SIDE && bounds.h >= wire::MIN_DRAWN_SIDE
 }
 
 fn truncate_label(ctx: &CanvasRenderingContext2d, label: &str, max_width: f64) -> Result<(String, f64), JsValue> {
@@ -202,6 +213,37 @@ fn fill_shape(ctx: &CanvasRenderingContext2d, x: f64, y: f64, w: f64, h: f64) ->
         ctx.fill_rect(x, y, w, h);
     }
     Ok(())
+}
+
+/// Fill the body of the rect at `bounds`.
+fn fill_body(
+    ctx: &CanvasRenderingContext2d,
+    state: &mut DrawState,
+    bounds: &Bounds,
+    fill: &'static str,
+) -> Result<(), JsValue> {
+    let (x, y, w, h) = inset(bounds);
+    if w < 0.5 || h < 0.5 {
+        return Ok(());
+    }
+    state.fill(ctx, fill);
+    fill_shape(ctx, x, y, w, h)
+}
+
+/// Fill the header strip of the container at `bounds`, on top of its body.
+fn fill_header(
+    ctx: &CanvasRenderingContext2d,
+    state: &mut DrawState,
+    bounds: &Bounds,
+    look: &Look,
+) -> Result<(), JsValue> {
+    let (x, y, w, h) = inset(bounds);
+    let header_height = look.header_height - GAP;
+    if w < 4.0 || h < 4.0 || header_height <= 0.0 {
+        return Ok(());
+    }
+    state.fill(ctx, look.header_fill);
+    fill_shape(ctx, x, y, w, header_height)
 }
 
 fn draw_container_label(
@@ -284,26 +326,17 @@ fn draw_leaf_label(
 /// background is drawn before the children that sit on top of it) and grouped by colour within a
 /// depth, so `fillStyle` is set roughly once per colour rather than once per rect. Rects have no
 /// borders: the `GAP` between them separates them (a hovered rect is outlined by the overlay).
-/// During the zoom animation `draw_labels` is false: text is the costliest per-rect
-/// work and is illegible mid-transition, so it is skipped until the view settles.
-fn draw_rects(ctx: &CanvasRenderingContext2d, rects: &[RenderRect], draw_labels: bool) -> Result<(), JsValue> {
+fn draw_rects(ctx: &CanvasRenderingContext2d, rects: &[RenderRect]) -> Result<(), JsValue> {
     let mut state = DrawState::default();
 
-    let mut order: Vec<usize> = (0..rects.len())
-        .filter(|&i| rects[i].w >= wire::MIN_DRAWN_SIDE && rects[i].h >= wire::MIN_DRAWN_SIDE)
-        .collect();
+    let mut order: Vec<usize> = (0..rects.len()).filter(|&i| is_drawn(&rects[i].bounds())).collect();
     // Colours are interned (`hsl`), so equal ones are the same string: grouping them by address
     // groups them as well as comparing their text, at a fraction of the cost.
     order.sort_unstable_by_key(|&i| (rects[i].depth, rects[i].fill.as_ptr()));
 
     // Pass 1 — bodies.
     for &i in &order {
-        let (x, y, w, h) = inset_rect(&rects[i]);
-        if w < 0.5 || h < 0.5 {
-            continue;
-        }
-        state.fill(ctx, rects[i].fill);
-        fill_shape(ctx, x, y, w, h)?;
+        fill_body(ctx, &mut state, &rects[i].bounds(), rects[i].fill)?;
     }
 
     // Pass 2 — container headers. Headers sit on their own body and never overlap other rects, so a
@@ -315,33 +348,41 @@ fn draw_rects(ctx: &CanvasRenderingContext2d, rects: &[RenderRect], draw_labels:
         .collect();
     headers.sort_unstable_by_key(|&i| rects[i].header_fill.as_ptr());
     for &i in &headers {
-        let (x, y, w, h) = inset_rect(&rects[i]);
-        if w < 4.0 || h < 4.0 {
-            continue;
-        }
-        let header_height = rects[i].header_height - GAP;
-        if header_height <= 0.0 {
-            continue;
-        }
-        state.fill(ctx, rects[i].header_fill);
-        fill_shape(ctx, x, y, w, header_height)?;
+        fill_header(ctx, &mut state, &rects[i].bounds(), &rects[i].look())?;
     }
 
     // Pass 3 — labels.
-    if draw_labels {
-        for &i in &order {
-            let (x, y, w, h) = inset_rect(&rects[i]);
-            if w < 4.0 || h < 4.0 {
-                continue;
-            }
-            if rects[i].kind.is_container() {
-                draw_container_label(ctx, &mut state, &rects[i], x, y, w)?;
-            } else {
-                draw_leaf_label(ctx, &mut state, &rects[i], x, y, w, h)?;
-            }
+    for &i in &order {
+        let (x, y, w, h) = inset(&rects[i].bounds());
+        if w < 4.0 || h < 4.0 {
+            continue;
+        }
+        if rects[i].kind.is_container() {
+            draw_container_label(ctx, &mut state, &rects[i], x, y, w)?;
+        } else {
+            draw_leaf_label(ctx, &mut state, &rects[i], x, y, w, h)?;
         }
     }
 
+    Ok(())
+}
+
+/// Draw a frame of a navigation zoom: the bodies and header strips of the rects at `frame`, as
+/// `draw_rects` would, in the order the plan sorted them in once for every frame. No labels: text
+/// is the costliest per-rect work and is illegible mid-transition, so it waits until the view
+/// settles.
+fn draw_zoom_frame(ctx: &CanvasRenderingContext2d, plan: &InterpolationPlan, frame: &[Bounds]) -> Result<(), JsValue> {
+    let mut state = DrawState::default();
+    for (index, bounds) in frame.iter().enumerate() {
+        if is_drawn(bounds) {
+            fill_body(ctx, &mut state, bounds, plan.look(index).fill)?;
+        }
+    }
+    for &index in plan.headers() {
+        if is_drawn(&frame[index]) {
+            fill_header(ctx, &mut state, &frame[index], plan.look(index))?;
+        }
+    }
     Ok(())
 }
 
@@ -355,7 +396,7 @@ fn draw_hover_overlay(
         let Some(rect) = rects.get(index) else {
             continue;
         };
-        let (x, y, w, h) = inset_rect(rect);
+        let (x, y, w, h) = inset(&rect.bounds());
         if w > 0.0 && h > 0.0 {
             let radius = RADIUS.min(w / 2.0).min(h / 2.0);
             if rect.header_height > 0.0 {
@@ -373,7 +414,7 @@ fn draw_hover_overlay(
     }
 
     if let Some(rect) = hovered_rect {
-        let (x, y, w, h) = inset_rect(rect);
+        let (x, y, w, h) = inset(&rect.bounds());
         if w > 0.0 && h > 0.0 {
             let radius = RADIUS.min(w / 2.0).min(h / 2.0);
             let fill_height = if rect.header_height > 0.0 {

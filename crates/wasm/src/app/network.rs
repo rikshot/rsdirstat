@@ -211,6 +211,7 @@ impl TreemapApp {
             self.view.zoom_anim = Some(ZoomAnim {
                 plan: InterpolationPlan::new(&from, &rects),
                 start_time: self.now(),
+                frame: Vec::new(),
             });
         }
         self.view.rect_index_by_id = crate::logic::build_rect_index(&rects);

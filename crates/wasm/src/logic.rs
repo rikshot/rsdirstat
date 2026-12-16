@@ -120,6 +120,64 @@ impl RenderRect {
             (self.parent_id, &self.name)
         }
     }
+
+    pub(crate) fn bounds(&self) -> Bounds {
+        Bounds {
+            x: self.x,
+            y: self.y,
+            w: self.w,
+            h: self.h,
+        }
+    }
+
+    pub(crate) fn look(&self) -> Look {
+        Look {
+            fill: self.fill,
+            header_fill: self.header_fill,
+            header_height: self.header_height,
+        }
+    }
+}
+
+/// A rect's box, in layout space.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Bounds {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+impl Bounds {
+    /// The box `progress` (0 to 1) of the way from this one to `to`.
+    fn lerp(self, to: Self, progress: f64) -> Self {
+        Self {
+            x: self.x + (to.x - self.x) * progress,
+            y: self.y + (to.y - self.y) * progress,
+            w: self.w + (to.w - self.w) * progress,
+            h: self.h + (to.h - self.h) * progress,
+        }
+    }
+
+    /// The box of no size at this one's centre, which a rect grows from as it enters a zoom and
+    /// shrinks to as it leaves one.
+    fn center(self) -> Self {
+        Self {
+            x: self.x + self.w * 0.5,
+            y: self.y + self.h * 0.5,
+            w: 0.0,
+            h: 0.0,
+        }
+    }
+}
+
+/// How a rect is drawn, apart from where: its colours and its header strip. All a zoom frame needs
+/// of a rect besides its box, as it draws no labels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Look {
+    pub fill: &'static str,
+    pub header_fill: &'static str,
+    pub header_height: f64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -129,16 +187,28 @@ pub(crate) struct HoverState {
     pub path_text: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-enum InterpolationStep {
-    Matched { from: RenderRect, to: RenderRect },
-    Entering { to: RenderRect },
-    Exiting { from: RenderRect },
+/// One rect's part in a zoom: its box moves from `from` to `to`, drawn with `look`. A rect in both
+/// layouts moves from where it was to where it goes; one only in the new layout grows from its
+/// centre, and one only in the old shrinks to its centre. Either way it keeps the look of the rect
+/// it becomes or, leaving, was.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct InterpolationStep {
+    from: Bounds,
+    to: Bounds,
+    look: Look,
+    depth: u8,
 }
 
+/// A navigation zoom, worked out once, when the layout it zooms to arrives, so that each of its
+/// frames only moves boxes, and none allocates or sorts anything.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct InterpolationPlan {
+    /// In the order a frame draws them, as a settled view draws its rects: by depth, a parent's
+    /// body before the children on top of it, then by fill, so each colour is set about once.
     steps: Vec<InterpolationStep>,
+    /// The indices into `steps` of the rects with a header strip, by its colour: the strips are
+    /// drawn in a pass of their own, after the bodies.
+    headers: Vec<usize>,
 }
 
 /// The topmost (last-drawn) rect under the cursor that `accept` takes.
@@ -208,75 +278,60 @@ pub(crate) fn build_hover_state(
 
 impl InterpolationPlan {
     pub(crate) fn new(from: &[RenderRect], to: &[RenderRect]) -> Self {
-        let mut from_by_key = HashMap::with_capacity(from.len());
-        for rect in from {
-            from_by_key.insert(rect.key(), rect);
-        }
+        let from_by_key: HashMap<_, _> = from.iter().map(|rect| (rect.key(), rect)).collect();
         let mut seen = HashSet::with_capacity(to.len());
         let mut steps = Vec::with_capacity(to.len() + from.len());
 
         for to_rect in to {
             seen.insert(to_rect.key());
-            if let Some(from_rect) = from_by_key.get(&to_rect.key()) {
-                steps.push(InterpolationStep::Matched {
-                    from: (*from_rect).clone(),
-                    to: to_rect.clone(),
-                });
-            } else {
-                steps.push(InterpolationStep::Entering { to: to_rect.clone() });
-            }
+            let to_bounds = to_rect.bounds();
+            steps.push(InterpolationStep {
+                from: from_by_key
+                    .get(&to_rect.key())
+                    .map_or(to_bounds.center(), |from_rect| from_rect.bounds()),
+                to: to_bounds,
+                look: to_rect.look(),
+                depth: to_rect.depth,
+            });
         }
-
-        for from_rect in from {
-            if seen.contains(&from_rect.key()) {
-                continue;
-            }
-            steps.push(InterpolationStep::Exiting {
-                from: from_rect.clone(),
+        for from_rect in from.iter().filter(|rect| !seen.contains(&rect.key())) {
+            let from_bounds = from_rect.bounds();
+            steps.push(InterpolationStep {
+                from: from_bounds,
+                to: from_bounds.center(),
+                look: from_rect.look(),
+                depth: from_rect.depth,
             });
         }
 
-        Self { steps }
+        // Colours are interned (`hsl`), so equal ones are the same string: grouping them by
+        // address groups them as well as comparing their text, at a fraction of the cost. Stable,
+        // so rects that tie keep their layout order.
+        steps.sort_by_key(|step| (step.depth, step.look.fill.as_ptr()));
+        let mut headers: Vec<usize> = (0..steps.len())
+            .filter(|&index| steps[index].look.header_height > 0.0)
+            .collect();
+        headers.sort_by_key(|&index| steps[index].look.header_fill.as_ptr());
+        Self { steps, headers }
     }
 
-    pub(crate) fn interpolate(&self, progress: f64) -> Vec<RenderRect> {
-        let clamped_progress = progress.clamp(0.0, 1.0);
-        let inverse = 1.0 - clamped_progress;
-        let mut result = Vec::with_capacity(self.steps.len());
+    /// Write into `frame` the boxes of the rects `progress` (0 to 1) of the way through the zoom,
+    /// in the order to draw them. Only the boxes, into a buffer the animation keeps from frame to
+    /// frame: how each is drawn doesn't change, and is in `look`.
+    pub(crate) fn interpolate_into(&self, progress: f64, frame: &mut Vec<Bounds>) {
+        let progress = progress.clamp(0.0, 1.0);
+        frame.clear();
+        frame.extend(self.steps.iter().map(|step| step.from.lerp(step.to, progress)));
+    }
 
-        for step in &self.steps {
-            // Each arm keeps the colours/name/flags of the rect it is animating toward (or, for
-            // exits, the one it is leaving) and only the geometry is interpolated.
-            let rect = match step {
-                InterpolationStep::Matched { from, to } => {
-                    let mut rect = to.clone();
-                    rect.x = from.x + (to.x - from.x) * clamped_progress;
-                    rect.y = from.y + (to.y - from.y) * clamped_progress;
-                    rect.w = from.w + (to.w - from.w) * clamped_progress;
-                    rect.h = from.h + (to.h - from.h) * clamped_progress;
-                    rect
-                }
-                InterpolationStep::Entering { to } => {
-                    let mut rect = to.clone();
-                    rect.x = to.x + to.w * 0.5 * inverse;
-                    rect.y = to.y + to.h * 0.5 * inverse;
-                    rect.w = to.w * clamped_progress;
-                    rect.h = to.h * clamped_progress;
-                    rect
-                }
-                InterpolationStep::Exiting { from } => {
-                    let mut rect = from.clone();
-                    rect.x = from.x + from.w * 0.5 * clamped_progress;
-                    rect.y = from.y + from.h * 0.5 * clamped_progress;
-                    rect.w = from.w * inverse;
-                    rect.h = from.h * inverse;
-                    rect
-                }
-            };
-            result.push(rect);
-        }
+    /// How to draw the rect at `index` of a frame.
+    pub(crate) fn look(&self, index: usize) -> &Look {
+        &self.steps[index].look
+    }
 
-        result
+    /// The indices into a frame of the rects with a header strip, in the order to draw the strips.
+    pub(crate) fn headers(&self) -> &[usize] {
+        &self.headers
     }
 }
 
@@ -484,6 +539,17 @@ mod tests {
         assert_eq!(hover.path_text, "/tmp/src/nested/main.rs");
     }
 
+    /// The boxes of the frame `progress` of the way through `plan`.
+    fn frame(plan: &InterpolationPlan, progress: f64) -> Vec<Bounds> {
+        let mut frame = vec![Bounds::default(); 7];
+        plan.interpolate_into(progress, &mut frame);
+        frame
+    }
+
+    fn bounds(x: f64, y: f64, w: f64, h: f64) -> Bounds {
+        Bounds { x, y, w, h }
+    }
+
     /// Files arrive without ids and are matched by folder and name: the same file moves between
     /// layouts, and a same-named file in another folder is a different one.
     #[test]
@@ -495,12 +561,14 @@ mod tests {
         };
         let from = vec![file(7, "a.rs", 0.0), file(7, "b.rs", 10.0)];
         let to = vec![file(7, "b.rs", 50.0), file(8, "a.rs", 90.0)];
-        let mid = InterpolationPlan::new(&from, &to).interpolate(0.5);
-
-        assert_eq!(mid.len(), 3);
-        assert_eq!((mid[0].name.as_str(), mid[0].x), ("b.rs", 30.0), "7/b.rs moves");
-        assert_eq!((mid[1].parent_id, mid[1].w), (8, 5.0), "8/a.rs enters");
-        assert_eq!((mid[2].parent_id, mid[2].w), (7, 5.0), "7/a.rs exits");
+        assert_eq!(
+            frame(&InterpolationPlan::new(&from, &to), 0.5),
+            [
+                bounds(30.0, 0.0, 10.0, 10.0), // 7/b.rs moves
+                bounds(92.5, 2.5, 5.0, 5.0),   // 8/a.rs enters
+                bounds(2.5, 2.5, 5.0, 5.0),    // 7/a.rs exits
+            ]
+        );
     }
 
     #[test]
@@ -513,18 +581,61 @@ mod tests {
             rect(1, 0, 50.0, 50.0, 50.0, 25.0, "a"),
             rect(3, 0, 0.0, 0.0, 20.0, 20.0, "c"),
         ];
-        let interpolated = InterpolationPlan::new(&from, &to).interpolate(0.5);
+        let plan = InterpolationPlan::new(&from, &to);
+        assert_eq!(
+            frame(&plan, 0.5),
+            [
+                bounds(25.0, 25.0, 75.0, 37.5),  // a moves
+                bounds(5.0, 5.0, 10.0, 10.0),    // c grows from its centre
+                bounds(112.5, 12.5, 25.0, 25.0), // b shrinks to its centre
+            ]
+        );
+        // From exactly the old layout to exactly the new one, whatever the progress says.
+        assert_eq!(
+            frame(&plan, -1.0),
+            [
+                bounds(0.0, 0.0, 100.0, 50.0),
+                bounds(10.0, 10.0, 0.0, 0.0),
+                bounds(100.0, 0.0, 50.0, 50.0),
+            ]
+        );
+        assert_eq!(
+            frame(&plan, 2.0),
+            [
+                bounds(50.0, 50.0, 50.0, 25.0),
+                bounds(0.0, 0.0, 20.0, 20.0),
+                bounds(125.0, 25.0, 0.0, 0.0),
+            ]
+        );
+    }
 
-        assert_eq!(interpolated.len(), 3);
-        assert_eq!(interpolated[0].id, 1);
-        assert_eq!(interpolated[0].x, 25.0);
-        assert_eq!(interpolated[0].w, 75.0);
-
-        assert_eq!(interpolated[1].id, 3);
-        assert_eq!(interpolated[1].w, 10.0);
-
-        assert_eq!(interpolated[2].id, 2);
-        assert_eq!(interpolated[2].w, 25.0);
+    /// A frame is drawn as a settled view is, parents first, so the plan sorts its rects by depth
+    /// once, and with them the rects whose header strips are drawn after.
+    #[test]
+    fn interpolation_plan_is_in_drawing_order() {
+        let at = |id, depth, x| {
+            let mut rect = rect(id, 0, x, 0.0, 10.0, 10.0, "r");
+            rect.depth = depth;
+            rect.fill = hsl(u16::from(depth), 50, 50);
+            rect.header_fill = hsl(u16::from(depth), 60, 60);
+            if depth == 3 {
+                rect.kind = RectKind::Dir;
+                rect.header_height = 0.0;
+            }
+            rect
+        };
+        let to = vec![at(1, 3, 0.0), at(2, 1, 10.0), at(3, 2, 20.0), at(4, 1, 30.0)];
+        let plan = InterpolationPlan::new(&to, &to);
+        let xs: Vec<f64> = frame(&plan, 1.0).iter().map(|bounds| bounds.x).collect();
+        assert_eq!(xs, [10.0, 30.0, 20.0, 0.0]);
+        let fills: Vec<&str> = (0..xs.len()).map(|index| plan.look(index).fill).collect();
+        assert_eq!(
+            fills,
+            ["hsl(1,50%,50%)", "hsl(1,50%,50%)", "hsl(2,50%,50%)", "hsl(3,50%,50%)"]
+        );
+        let mut headers = plan.headers().to_vec();
+        headers.sort_unstable();
+        assert_eq!(headers, [0, 1, 2], "the folder drawn as one block has no strip");
     }
 
     #[test]
