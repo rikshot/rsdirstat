@@ -213,6 +213,39 @@ async fn filter_by_min_size(page: &playwright_rs::Page) {
     );
 }
 
+/// Stepping the size filter sends the filter once the stepping pauses, not at every step: a number
+/// field fires `change` for each step of its arrow keys and spin buttons, as well as `input`, and
+/// that isn't the field being committed.
+///
+/// The steps are taken in the page, five in one go, each with the `input` and `change` a browser
+/// fires for it, counting what the page sends meanwhile: listeners run within `dispatchEvent`, so
+/// a filter sent at a step is sent before the steps end. Pressing the arrow key five times from
+/// here instead would be a round trip each, and on a loaded CI runner one can take longer than the
+/// 300 ms pause the filter waits for, which then sends it between steps as it should. Nor can the
+/// layouts tell: filters sent together reach the server together, and it lays out once for them.
+async fn filter_size_steps_send_once(page: &playwright_rs::Page) {
+    let before = layout_seq(page).await;
+    let sent = page
+        .locator("#filter-min")
+        .evaluate::<u32>(
+            "el => { let sent = 0; const send = WebSocket.prototype.send; \
+             WebSocket.prototype.send = function (data) { sent++; return send.call(this, data); }; \
+             try { for (let i = 0; i < 5; i++) { el.stepUp(); \
+             el.dispatchEvent(new Event('input', { bubbles: true })); \
+             el.dispatchEvent(new Event('change', { bubbles: true })); } } \
+             finally { WebSocket.prototype.send = send; } return sent; }",
+            (),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent, 0, "the size filter's steps sent {sent} messages before the pause");
+    // Once the pause is over, the filter goes, and once.
+    wait_for_layout_after(page, before).await;
+    assert_no_layout_after(page, before + 1, "the steps' filter was sent more than once").await;
+    let value = page.locator("#filter-min").input_value(None).await.unwrap();
+    assert_eq!(value, "5", "five steps up from empty");
+}
+
 async fn hover_shows_tooltip(page: &playwright_rs::Page) {
     let tooltip = page.locator("#tooltip");
     let display = tooltip
@@ -551,6 +584,7 @@ browser_tests! {
     filter_ext => filter_by_extension,
     filter_name => filter_by_name,
     filter_size => filter_by_min_size,
+    filter_size_steps => filter_size_steps_send_once,
     tooltip => hover_shows_tooltip,
     path_bar => hover_shows_path_bar,
     hover_position => hover_hits_rect_under_cursor,

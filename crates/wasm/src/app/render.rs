@@ -50,7 +50,8 @@ impl TreemapApp {
                 self.view.buffer_dirty = true;
             }
         } else {
-            if self.view.buffer_dirty {
+            let drew_buffer = self.view.buffer_dirty;
+            if drew_buffer {
                 self.surface.buffer_context.set_fill_style_str(BACKGROUND);
                 self.surface
                     .buffer_context
@@ -73,6 +74,12 @@ impl TreemapApp {
                 hover.map_or(&[], |hover| &hover.hovered_ancestor_indices),
                 &self.view.rects,
             )?;
+            // The layouts that came in are drawn: what they took the page, so that the server sends
+            // no more of them than it has time for.
+            if drew_buffer && let Some(handled) = self.view.undrawn_cost.take() {
+                let ms = (handled + self.now() - now).round() as u32;
+                self.send_message(ClientMessage::Drawn { ms })?;
+            }
         }
         Ok(())
     }

@@ -65,6 +65,12 @@ struct ViewConfig {
     filtered: FilteredSizes,
     /// What the last layout sent showed.
     shown: Option<Shown>,
+    /// How long its layouts held the tree's read lock, which the scan waits on (see
+    /// `SCAN_LAYOUT_COST_FACTOR`).
+    layout_cost: ShorterOfLastTwo,
+    /// What the page reports its layouts took it (`ClientMessage::Drawn`, see
+    /// `SCAN_PAGE_COST_FACTOR`).
+    page_cost: ShorterOfLastTwo,
 }
 
 impl Default for ViewConfig {
@@ -78,7 +84,23 @@ impl Default for ViewConfig {
             filter: FilterConfig::default(),
             filtered: FilteredSizes::default(),
             shown: None,
+            layout_cost: ShorterOfLastTwo::default(),
+            page_cost: ShorterOfLastTwo::default(),
         }
+    }
+}
+
+/// Of the last two times something took, the shorter, so one slowed by a hiccup doesn't count.
+#[derive(Default)]
+struct ShorterOfLastTwo {
+    last: Duration,
+    shorter: Duration,
+}
+
+impl ShorterOfLastTwo {
+    fn record(&mut self, took: Duration) {
+        self.shorter = took.min(self.last);
+        self.last = took;
     }
 }
 
@@ -103,10 +125,28 @@ struct Shown {
 /// as soon as its view changes.
 const SCAN_LAYOUT_INTERVAL: Duration = Duration::from_millis(45);
 
-/// While a scan streams in, a tab waits at least this many times as long as its last layout took
-/// before the next. Laying out holds the tree's read lock, and a big filtered view can take longer
-/// than `SCAN_LAYOUT_INTERVAL`: back to back, a few tabs would keep the scan's events from the tree.
+/// How late a timer can fire of itself: Windows fires them on its 15.6 ms tick, and tokio rounds
+/// them up to the millisecond.
+const TIMER_SLACK: Duration = Duration::from_millis(20);
+
+/// While a scan streams in, a tab waits at least this many times as long as its layouts hold the
+/// tree's read lock before the next: a big filtered view can hold it for longer than
+/// `SCAN_LAYOUT_INTERVAL`, and back to back, a few tabs would keep the scan's events from the tree.
+/// Only the hold counts, not the wait for the lock or the encoding and sending after it, which keep
+/// nothing from the tree; and of a tab's last two layouts, the shorter, so one slowed by a hiccup (its
+/// thread preempted by the scan's) doesn't hold the next back by four times as long.
 const SCAN_LAYOUT_COST_FACTOR: u32 = 4;
+
+/// While a scan streams in, a tab also waits at least this many times as long as its page reports
+/// its layouts took it, handling and drawing them, before the next. In Firefox that can be ten times
+/// as long as the server takes over one, and sent faster than the page can take them, layouts keep
+/// its main thread so busy that the pointer and everything else on the page lag. Again of the last
+/// two reports, the shorter, so a garbage collection in one doesn't hold the next layout back.
+const SCAN_PAGE_COST_FACTOR: u32 = 3;
+
+/// The most a page's report of its layouts' cost counts for: a tab is never paced to fewer than one
+/// layout every `SCAN_PAGE_COST_FACTOR` seconds.
+const MAX_PAGE_COST: Duration = Duration::from_secs(1);
 
 /// Grace period after the last client disconnects before the server exits. Long enough to
 /// survive a page reload (which briefly drops the WebSocket) without shutting down underneath
@@ -453,6 +493,7 @@ async fn serve_until_stopped(
 /// layout did.
 fn update_tab(state: &AppState, view: &mut ViewConfig) -> (Option<Bytes>, Option<Bytes>) {
     let tree = state.scan.tree.read();
+    let locked = Instant::now();
     // The phase too under the tree's lock, under which the relay ends a scan: so a layout of the
     // final tree is never one marked as still running.
     let (scan_done, scan_time) = match *state.scan.phase.lock() {
@@ -501,6 +542,7 @@ fn update_tab(state: &AppState, view: &mut ViewConfig) -> (Option<Bytes>, Option
     let dir_count = u32::try_from(tree.nodes().len()).unwrap_or(u32::MAX);
     let partial = scan_done && !tree.is_complete();
     drop(tree);
+    view.layout_cost.record(locked.elapsed());
 
     let payload = wire::LayoutPayload {
         root_size: layout.size,
@@ -1059,12 +1101,14 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
     // Whether the tree or the view changed since the last layout sent.
     let mut stale = false;
     let mut last_layout = tokio::time::Instant::now();
-    let mut layout_took = Duration::ZERO;
     loop {
         // While a scan streams in, layouts are rate-limited; otherwise one goes out at once.
         let scanning = matches!(*state.scan.phase.lock(), ScanPhase::Running { .. });
         let layout_due = if scanning {
-            last_layout + SCAN_LAYOUT_INTERVAL.max(layout_took * SCAN_LAYOUT_COST_FACTOR)
+            last_layout
+                + SCAN_LAYOUT_INTERVAL
+                    .max(view.layout_cost.shorter * SCAN_LAYOUT_COST_FACTOR)
+                    .max(view.page_cost.shorter * SCAN_PAGE_COST_FACTOR)
         } else {
             tokio::time::Instant::now()
         };
@@ -1095,13 +1139,17 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
             }
             () = tokio::time::sleep_until(layout_due), if stale => {
                 stale = false;
-                last_layout = tokio::time::Instant::now();
+                // Counted from when it was due, not from when the timer fired, which can be up to
+                // `TIMER_SLACK` late and would add that to every interval. From now, though, when it
+                // fired later than that, as for a tab that had nothing new to show until well after
+                // it was due: from then, the next layout could follow this one almost at once.
+                let now = tokio::time::Instant::now();
+                last_layout = if now < layout_due + TIMER_SLACK { layout_due } else { now };
                 // Before laying out, so a change made meanwhile makes the tab stale again.
                 tree_changes.mark_unchanged();
                 // Off the async workers: laying out a big filtered view under the tree's lock can
                 // take tens of milliseconds, which would hold up the other tabs and requests.
                 let (scan_start, layout) = tokio::task::block_in_place(|| update_tab(&state, &mut view));
-                layout_took = last_layout.elapsed();
                 for message in [scan_start, layout].into_iter().flatten() {
                     if socket.send(Message::Binary(message)).await.is_err() {
                         return;
@@ -1183,6 +1231,11 @@ fn handle_client_message(state: &Arc<AppState>, view: &mut ViewConfig, data: &[u
         ClientMessage::ScanPath { path } => {
             // A path that can't be scanned sends the page back to the picker (see `relay_scan`).
             start_scan(state, Some(path.into()), ScanPhase::can_scan_path);
+            false
+        }
+        ClientMessage::Drawn { ms } => {
+            view.page_cost
+                .record(Duration::from_millis(ms.into()).min(MAX_PAGE_COST));
             false
         }
     }

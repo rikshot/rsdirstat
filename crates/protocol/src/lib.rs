@@ -239,6 +239,12 @@ pub enum ClientMessage {
     ScanPath {
         path: String,
     },
+    /// How long, in milliseconds, the page spent on the layouts it just drew: handling each as it
+    /// came in, and drawing the last. Sent after drawing them, so that while a scan streams in the
+    /// server can send the tab no more layouts than it has time for.
+    Drawn {
+        ms: u32,
+    },
 }
 
 impl ClientMessage {
@@ -465,6 +471,14 @@ mod tests {
     #[test]
     fn rescan_round_trips() {
         assert_eq!(client_roundtrip(ClientMessage::Rescan), ClientMessage::Rescan);
+    }
+
+    #[test]
+    fn drawn_round_trips() {
+        assert_eq!(
+            client_roundtrip(ClientMessage::Drawn { ms: 85 }),
+            ClientMessage::Drawn { ms: 85 }
+        );
     }
 
     #[test]

@@ -129,6 +129,7 @@ impl TreemapApp {
     }
 
     pub(super) fn handle_ws_message(&mut self, event: MessageEvent) -> Result<(), JsValue> {
+        let start = self.now();
         let Ok(buffer) = event.data().dyn_into::<ArrayBuffer>() else {
             return Ok(());
         };
@@ -169,6 +170,7 @@ impl TreemapApp {
                     set_hidden(&self.chrome.treemap_view, false)?;
                 }
                 self.handle_layout(payload)?;
+                *self.view.undrawn_cost.get_or_insert(0.0) += self.now() - start;
             }
             None => {}
         }

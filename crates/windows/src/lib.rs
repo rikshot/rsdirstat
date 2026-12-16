@@ -13,6 +13,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdType, OpenFileById,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{GetErrorMode, SEM_FAILCRITICALERRORS, SetErrorMode};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+};
 
 mod entry;
 mod mft;
@@ -29,6 +32,46 @@ pub fn fail_critical_errors() {
     // SAFETY: both calls take and return plain flags, and change nothing but this process's error
     // mode.
     unsafe { SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS) };
+}
+
+/// The calling thread runs below normal priority until this is dropped, and then as it did before:
+/// every thread of a scan does. A scan keeps a thread per CPU busy, and at normal priority Windows
+/// gives them their turns on the CPUs alongside every other program's threads, a browser's drawing
+/// the treemap among them. Firefox, whose page runs on normal-priority threads (Chromium raises its
+/// own), would get them so late that the page lags for the whole scan. Below normal, a scan still
+/// takes every CPU that nothing else wants, which is most of the time nearly all of them.
+struct ScanPriority {
+    before: i32,
+    /// Made and dropped on the same thread, whose priority it sets.
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+impl ScanPriority {
+    fn enter() -> Self {
+        // SAFETY: `GetCurrentThread` takes nothing and returns a pseudo-handle for the calling
+        // thread, which is never closed and is valid for as long as the thread runs.
+        let thread = unsafe { GetCurrentThread() };
+        // SAFETY: `thread` is the calling thread's pseudo-handle, which carries the access
+        // `GetThreadPriority` needs; it reads a number and touches no memory of ours.
+        let before = unsafe { GetThreadPriority(thread) };
+        // SAFETY: as above, for `SetThreadPriority`, given one of its documented priority levels.
+        unsafe { SetThreadPriority(thread, THREAD_PRIORITY_BELOW_NORMAL) };
+        Self {
+            before,
+            _thread: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for ScanPriority {
+    fn drop(&mut self) {
+        // `THREAD_PRIORITY_ERROR_RETURN`: what it was couldn't be read.
+        if self.before != i32::MAX {
+            // SAFETY: the guard is dropped on the thread that made it (it isn't `Send`), so the
+            // pseudo-handle is that thread's, and `before` is a priority `GetThreadPriority` gave.
+            unsafe { SetThreadPriority(GetCurrentThread(), self.before) };
+        }
+    }
 }
 
 /// `s` as a NUL-terminated UTF-16 string, for the Windows API.
