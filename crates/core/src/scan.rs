@@ -296,6 +296,25 @@ const ENTRIES_PER_PROGRESS: u32 = 64;
 /// How often the waiting caller samples progress and the cancel flag.
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
 
+/// When `run_scan` gives up on a scan that makes no progress, and how often it looks. Outside the
+/// tests always the constants above; a test needs a stall to come well within half a minute, and a
+/// poll interval it chooses, long to show that a wakeup and not a poll ended a wait, or short so
+/// the caller's flag is seen at once, rather than racing the scan's own fifth of a second.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Timing {
+    /// No progress for this long is a stall.
+    pub(crate) stall_timeout: Duration,
+    /// How often the waiter samples progress and the caller's cancel flag.
+    pub(crate) poll_interval: Duration,
+}
+
+impl Timing {
+    pub(crate) const DEFAULT: Self = Self {
+        stall_timeout: STALL_TIMEOUT,
+        poll_interval: POLL_INTERVAL,
+    };
+}
+
 /// A scan that has begun: its `ScanStart` sent, and its root and channel ready for the rest.
 pub struct Started {
     root: PathBuf,
@@ -357,12 +376,28 @@ pub enum ScanOutcome {
 /// can't open, look at or list it reports there too, which decides what is left out quietly and
 /// what makes the scan [`ScanOutcome::Incomplete`].
 ///
-/// Returns once the walk finishes, the `cancel` flag is set (within [`POLL_INTERVAL`]), or the scan
-/// stalls. `ScanDone` is sent last, and the channel is dropped on return, so the receiver's closes
-/// then. Workers are detached rather than joined so that one blocked in a syscall can't hold the
-/// scan open; whatever it finds afterwards is dropped.
+/// Returns once the walk finishes, the `cancel` flag is set (seen within a fifth of a second), or the
+/// scan stalls ([`STALL_TIMEOUT`]). `ScanDone` is sent last, and the channel is dropped on return,
+/// so the receiver's closes then. Workers are detached rather than joined so that one blocked in a
+/// syscall can't hold the scan open; whatever it finds afterwards is dropped.
 pub fn run_scan<H, F>(scan: Started, handle: H, id: u64, cancel: Arc<AtomicBool>, threads: usize, read_dir: F)
 where
+    H: Send + 'static,
+    F: Fn(&DirJob<H>, &mut [u8], &mut DirSink<'_, H>) + Send + Sync + 'static,
+{
+    run_scan_timed(scan, handle, id, cancel, threads, Timing::DEFAULT, read_dir);
+}
+
+/// [`run_scan`], stalling and polling as `timing` says.
+pub(crate) fn run_scan_timed<H, F>(
+    scan: Started,
+    handle: H,
+    id: u64,
+    cancel: Arc<AtomicBool>,
+    threads: usize,
+    timing: Timing,
+    read_dir: F,
+) where
     H: Send + 'static,
     F: Fn(&DirJob<H>, &mut [u8], &mut DirSink<'_, H>) + Send + Sync + 'static,
 {
@@ -395,7 +430,7 @@ where
         thread::spawn(move || run_worker(&shared, &*read_dir, &active[worker_index]));
     }
 
-    let outcome = match shared.queue.wait(STALL_TIMEOUT, || {
+    let outcome = match shared.queue.wait(timing, || {
         eprintln!("Stuck directories:");
         for path in active.iter() {
             let path = path.lock().unwrap();
@@ -700,16 +735,17 @@ impl<T> WorkQueue<T> {
         self.idle.notify_all();
     }
 
-    /// Block until the work is done, the caller's flag cancels it, or no progress has been made for
-    /// `stall_timeout`; in that last case call `on_stall`, then cancel the queue.
-    fn wait(&self, stall_timeout: Duration, on_stall: impl FnOnce()) -> ScanOutcome {
+    /// Block until the work is done, the caller's flag cancels it (seen within a poll interval), or
+    /// no progress has been made for the stall timeout; in that last case call `on_stall`, then
+    /// cancel the queue.
+    fn wait(&self, timing: Timing, on_stall: impl FnOnce()) -> ScanOutcome {
         let mut last_progress = self.progress.load(Ordering::Relaxed);
         let mut quiet = Duration::ZERO;
         let mut state = self.state.lock().unwrap();
         loop {
             state = self
                 .idle
-                .wait_timeout_while(state, POLL_INTERVAL, |state| {
+                .wait_timeout_while(state, timing.poll_interval, |state| {
                     state.pending != 0 && !self.cancelled.load(Ordering::Relaxed)
                 })
                 .unwrap()
@@ -732,8 +768,8 @@ impl<T> WorkQueue<T> {
                 quiet = Duration::ZERO;
                 continue;
             }
-            quiet += POLL_INTERVAL;
-            if quiet >= stall_timeout {
+            quiet += timing.poll_interval;
+            if quiet >= timing.stall_timeout {
                 drop(state);
                 eprintln!("Scan stalled, finishing with partial results");
                 on_stall();
@@ -754,6 +790,22 @@ mod tests {
     fn queue<T>() -> WorkQueue<T> {
         WorkQueue::new(Arc::default())
     }
+
+    /// A stall after `stall_timeout`, looked for every `poll_interval`.
+    fn timing(stall_timeout: Duration, poll_interval: Duration) -> Timing {
+        Timing {
+            stall_timeout,
+            poll_interval,
+        }
+    }
+
+    /// Long enough that only a wakeup, not a poll, can end a wait in a test, however loaded the
+    /// machine running it.
+    const NEVER: Duration = Duration::from_secs(10);
+
+    /// The most a test allows for what should take a few milliseconds: half of `NEVER`, so it fails
+    /// only if the wait ran out instead of being woken, not because the machine is busy.
+    const PROMPTLY: Duration = Duration::from_secs(5);
 
     fn pending<T>(q: &WorkQueue<T>) -> usize {
         q.state.lock().unwrap().pending
@@ -891,15 +943,11 @@ mod tests {
         };
         let started = Instant::now();
         assert_eq!(
-            q.wait(STALL_TIMEOUT, || panic!("no stall expected")),
+            q.wait(timing(STALL_TIMEOUT, NEVER), || panic!("no stall expected")),
             ScanOutcome::Complete
         );
-        // Well under the polling interval: completion wakes the waiter directly.
-        assert!(
-            started.elapsed() < Duration::from_millis(150),
-            "took {:?}",
-            started.elapsed()
-        );
+        // Well under the poll interval: completion wakes the waiter directly.
+        assert!(started.elapsed() < PROMPTLY, "took {:?}", started.elapsed());
         worker.join().unwrap();
     }
 
@@ -915,15 +963,14 @@ mod tests {
         };
         cancel.store(true, Ordering::Relaxed);
         let started = Instant::now();
+        // Nothing wakes the waiter for the caller's flag: it sees it at its next poll.
         assert_eq!(
-            q.wait(STALL_TIMEOUT, || panic!("no stall expected")),
+            q.wait(timing(STALL_TIMEOUT, Duration::from_millis(10)), || panic!(
+                "no stall expected"
+            )),
             ScanOutcome::Cancelled
         );
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "took {:?}",
-            started.elapsed()
-        );
+        assert!(started.elapsed() < PROMPTLY, "took {:?}", started.elapsed());
         assert_eq!(blocked.join().unwrap(), None, "a blocked worker must be released");
     }
 
@@ -933,7 +980,9 @@ mod tests {
         q.push(vec![1]);
         let _stuck = q.take().unwrap(); // never finished, no progress recorded
         let reported = AtomicBool::new(false);
-        let outcome = q.wait(Duration::from_millis(400), || reported.store(true, Ordering::Relaxed));
+        let outcome = q.wait(timing(Duration::from_millis(100), Duration::from_millis(10)), || {
+            reported.store(true, Ordering::Relaxed)
+        });
         assert_eq!(outcome, ScanOutcome::Stalled);
         assert!(
             reported.load(Ordering::Relaxed),
@@ -952,14 +1001,18 @@ mod tests {
             let q = Arc::clone(&q);
             thread::spawn(move || {
                 let _ = q.take().unwrap();
-                for _ in 0..20 {
-                    thread::sleep(Duration::from_millis(50)); // 1s in all, past the timeout below
+                // Progress every 10ms for 2s in all, twice the stall timeout below: only a worker
+                // kept off the CPU for a whole second could look stuck.
+                for _ in 0..200 {
+                    thread::sleep(Duration::from_millis(10));
                     q.record_progress();
                 }
                 q.finish_one();
             })
         };
-        let outcome = q.wait(Duration::from_millis(400), || panic!("reading is progress"));
+        let outcome = q.wait(timing(Duration::from_secs(1), Duration::from_millis(10)), || {
+            panic!("reading is progress")
+        });
         assert_eq!(outcome, ScanOutcome::Complete);
         worker.join().unwrap();
     }
@@ -974,7 +1027,8 @@ mod tests {
         let _last = q.take().unwrap();
         let waiter = {
             let q = Arc::clone(&q);
-            thread::spawn(move || q.wait(STALL_TIMEOUT, || panic!("no stall expected")))
+            // Never polling, so it's the last `finish_one` that wakes it.
+            thread::spawn(move || q.wait(timing(STALL_TIMEOUT, NEVER), || panic!("no stall expected")))
         };
         thread::sleep(Duration::from_millis(20)); // the waiter is blocked on `idle`
         cancel.store(true, Ordering::Relaxed);
@@ -1156,12 +1210,16 @@ mod tests {
         };
         let (tx, rx) = mpsc::channel();
         let started = Instant::now();
-        run_scan(Started::new("/root".into(), tx), (), 1, cancel, 4, read_dir);
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "took {:?}",
-            started.elapsed()
+        run_scan_timed(
+            Started::new("/root".into(), tx),
+            (),
+            1,
+            cancel,
+            4,
+            timing(STALL_TIMEOUT, Duration::from_millis(10)),
+            read_dir,
         );
+        assert!(started.elapsed() < PROMPTLY, "took {:?}", started.elapsed());
         // The channel closes with `ScanDone`, even though workers may still be inside directories.
         let events: Vec<_> = rx.iter().collect();
         assert!(matches!(
@@ -1171,6 +1229,69 @@ mod tests {
             })
         ));
         assert!(events.len() < 1000, "the walk must stop: {} events", events.len());
+    }
+
+    /// Sends on its channel when dropped: by `run_scan`'s `read_dir`, once no worker holds it any
+    /// more, so every worker has finished its last directory.
+    struct DropSignal(mpsc::Sender<()>);
+
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    /// A worker stuck in a directory past the stall timeout ends the scan `Stalled`, and what it
+    /// finds once it gets going again is dropped: `ScanDone` is the last event.
+    #[test]
+    fn a_stalled_scan_drops_what_the_stuck_worker_finds_later() {
+        let (unblock, blocked) = mpsc::channel::<()>();
+        let blocked = Mutex::new(blocked);
+        let (workers_done, all_gone) = mpsc::channel();
+        let signal = DropSignal(workers_done);
+        let read_dir = move |job: &DirJob<u64>, _: &mut [u8], sink: &mut DirSink<'_, u64>| {
+            let _keep = &signal;
+            match job.handle {
+                1 => sink.dir(2, "stuck", 2),
+                _ => {
+                    // A dead network mount: no progress until the test lets it go.
+                    blocked.lock().unwrap().recv().unwrap();
+                    sink.file("late", 10, 0, None);
+                }
+            }
+        };
+        let (tx, rx) = mpsc::channel();
+        run_scan_timed(
+            Started::new("/root".into(), tx),
+            1,
+            1,
+            Arc::default(),
+            2,
+            timing(Duration::from_millis(100), Duration::from_millis(10)),
+            read_dir,
+        );
+
+        unblock.send(()).unwrap();
+        all_gone
+            .recv_timeout(NEVER)
+            .expect("the stuck worker finishes once unblocked");
+        let events: Vec<_> = rx.iter().collect();
+        assert!(
+            matches!(
+                events.last(),
+                Some(ScanEvent::ScanDone {
+                    outcome: ScanOutcome::Stalled
+                })
+            ),
+            "{events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event, ScanEvent::Dir { id: 2, .. })),
+            "the stuck directory's late Dir is dropped: {events:?}"
+        );
+        assert!(events.iter().any(|event| matches!(event, ScanEvent::Dir { id: 1, .. })));
     }
 
     fn shared() -> Shared<()> {
