@@ -945,8 +945,8 @@ fn api_request_allowed(headers: &HeaderMap, session: &Session) -> bool {
     origin_ok && site_ok
 }
 
-/// Whether `authority` (`host[:port]`, as in a `Host` header or an origin) names this machine:
-/// `localhost` or a loopback IP.
+/// Whether `authority` (`host[:port]`, as in a `Host` header) names this machine: `localhost` or a
+/// loopback IP, on any port. An `Origin` must name this server's port too (`Session::is_own_origin`).
 fn authority_is_loopback(authority: &str) -> bool {
     let host = if let Some(after) = authority.strip_prefix('[') {
         after.split(']').next().unwrap_or("") // IPv6 literal: [host]:port
