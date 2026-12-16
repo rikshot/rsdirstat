@@ -1,6 +1,7 @@
-use super::dom::{delegated_attribute, listen, set_hidden, with_app};
+use super::dom::{delegated_attribute, listen, log_error, set_hidden, with_app};
 use super::network::fetch_volumes;
 use super::*;
+use crate::logic::{filter_message, treemap_label};
 
 impl TreemapApp {
     pub(super) fn install_event_listeners(&self) -> Result<(), JsValue> {
@@ -13,6 +14,14 @@ impl TreemapApp {
         listen(canvas, "contextmenu", |app, event: MouseEvent| {
             event.prevent_default();
             app.handle_context_menu(event)
+        })?;
+        // The keyboard's way out of a folder, as clicking its parent's crumb is the pointer's.
+        listen(canvas, "keydown", |app, event: web_sys::KeyboardEvent| {
+            if !matches!(event.key().as_str(), "Escape" | "Backspace") {
+                return Ok(());
+            }
+            event.prevent_default();
+            app.navigate_up()
         })?;
         listen(&self.window, "resize", |app, _: Event| app.handle_resize())?;
 
@@ -63,6 +72,7 @@ impl TreemapApp {
         listen(&chrome.rescan_button, "click", |app, _: Event| {
             app.send_message(ClientMessage::Rescan)
         })?;
+        listen(&chrome.start_button, "click", |app, _: Event| app.handle_manual_start())?;
         listen(&chrome.picker_refresh_button, "click", |app, _: Event| {
             app.load_volumes()
         })?;
@@ -119,45 +129,56 @@ impl TreemapApp {
     /// Send the filter as the toolbar has it, superseding a debounced send still pending.
     pub(super) fn send_filter_now(&mut self) -> Result<(), JsValue> {
         self.cancel_filter_send();
-        let extensions = self
-            .chrome
-            .filter_ext_input
-            .value()
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(Box::from)
-            .collect();
-        let min_value = self.chrome.filter_min_input.value().parse::<f64>().unwrap_or(0.0);
-        let min_unit = self.chrome.filter_min_unit_select.value().parse::<u64>().unwrap_or(1);
-        self.send_message(ClientMessage::Filter {
-            extensions,
-            min_size: (min_value * min_unit as f64).floor() as u64,
-            name_pattern: self.chrome.filter_name_input.value().trim().to_string(),
-        })
+        let chrome = &self.chrome;
+        self.send_message(filter_message(
+            &chrome.filter_ext_input.value(),
+            &chrome.filter_name_input.value(),
+            &chrome.filter_min_input.value(),
+            &chrome.filter_min_unit_select.value(),
+        ))
     }
 
+    /// The breadcrumb of the folder in view: a button for each folder from the root down to it,
+    /// which zooms out to that folder, and the canvas's accessible name, which says where it is.
     pub(super) fn build_breadcrumb(&mut self) -> Result<(), JsValue> {
         if self.view.rendered_breadcrumb == self.view.breadcrumb {
             return Ok(());
         }
-        self.chrome.breadcrumb_bar.set_inner_html("");
+        let bar = &self.chrome.breadcrumb_bar;
+        // Rebuilding removes the crumb a keyboard user just pressed, and the focus with it, which
+        // would go back to the top of the page: it goes to the new current crumb instead.
+        let had_focus = self
+            .document
+            .active_element()
+            .is_some_and(|element| bar.contains(Some(element.as_ref())));
+        bar.set_text_content(None);
+        let mut current = None;
         for (index, entry) in self.view.breadcrumb.iter().enumerate() {
             if index > 0 {
                 let separator = self.document.create_element("span")?;
                 separator.set_class_name("separator");
+                separator.set_attribute("aria-hidden", "true")?;
                 separator.set_text_content(Some("/"));
-                self.chrome.breadcrumb_bar.append_child(&separator)?;
+                bar.append_child(&separator)?;
             }
-            let span = self.document.create_element("span")?;
-            span.set_text_content(Some(&entry.name));
+            let crumb = self.document.create_element("button")?;
+            crumb.set_attribute("type", "button")?;
+            crumb.set_text_content(Some(&entry.name));
             if index + 1 == self.view.breadcrumb.len() {
-                span.set_class_name("current");
+                crumb.set_class_name("current");
+                crumb.set_attribute("aria-current", "page")?;
             } else {
-                span.set_attribute("data-breadcrumb-index", &index.to_string())?;
+                crumb.set_attribute("data-breadcrumb-index", &index.to_string())?;
             }
-            self.chrome.breadcrumb_bar.append_child(&span)?;
+            bar.append_child(&crumb)?;
+            current = Some(crumb);
         }
+        if had_focus && let Some(current) = current {
+            current.unchecked_into::<HtmlElement>().focus()?;
+        }
+        self.surface
+            .canvas
+            .set_attribute("aria-label", &treemap_label(&self.view.breadcrumb, self.view.separator))?;
         self.view.rendered_breadcrumb = self.view.breadcrumb.clone();
         self.scroll_breadcrumb_to_end();
         Ok(())
@@ -186,6 +207,14 @@ impl TreemapApp {
         })
     }
 
+    /// Zoom out to the parent of the folder in view, as its crumb does; nothing at the root.
+    pub(super) fn navigate_up(&mut self) -> Result<(), JsValue> {
+        match self.view.breadcrumb.len().checked_sub(2) {
+            Some(parent) => self.handle_breadcrumb_click(parent),
+            None => Ok(()),
+        }
+    }
+
     pub(super) fn show_picker(&mut self) -> Result<(), JsValue> {
         set_hidden(&self.chrome.treemap_view, true)?;
         set_hidden(&self.chrome.picker_element, false)?;
@@ -199,27 +228,27 @@ impl TreemapApp {
     }
 
     pub(super) fn load_volumes(&mut self) -> Result<(), JsValue> {
-        self.set_picker_message("Loading volumes...");
+        self.set_picker_message("Loading volumes...")?;
         spawn_local(async move {
             let result = fetch_volumes().await;
-            with_app(|app| {
-                let _ = app.borrow_mut().apply_volume_result(result);
-            });
+            with_app(|app| log_error(app.borrow_mut().apply_volume_result(result)));
         });
         Ok(())
     }
 
-    /// Fill the picker grid with just `message`.
-    fn set_picker_message(&self, message: &str) {
-        self.chrome
-            .picker_grid
-            .set_inner_html(&format!(r#"<div class="picker-loading">{message}</div>"#));
+    /// Fill the picker grid with just `message`, announced as the picker's status.
+    fn set_picker_message(&self, message: &str) -> Result<(), JsValue> {
+        let grid = &self.chrome.picker_grid;
+        grid.set_text_content(None);
+        self.append_div(grid, "picker-loading", message)?
+            .set_attribute("role", "status")
     }
 
+    /// The volume cards, or what went wrong; a failure to fetch them is passed on, for the console.
     pub(super) fn apply_volume_result(&mut self, result: Result<Vec<VolumeInfo>, JsValue>) -> Result<(), JsValue> {
         let message = match result {
             Ok(volumes) if !volumes.is_empty() => {
-                self.chrome.picker_grid.set_inner_html("");
+                self.chrome.picker_grid.set_text_content(None);
                 for volume in volumes {
                     self.chrome
                         .picker_grid
@@ -228,10 +257,12 @@ impl TreemapApp {
                 return Ok(());
             }
             Ok(_) => "No volumes found",
-            Err(_) => "Failed to load volumes",
+            Err(error) => {
+                self.set_picker_message("Failed to load volumes")?;
+                return Err(error);
+            }
         };
-        self.set_picker_message(message);
-        Ok(())
+        self.set_picker_message(message)
     }
 
     /// A new `<div>` of class `class` holding `text`, at the end of `parent`.

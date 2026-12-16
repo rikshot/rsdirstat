@@ -8,3 +8,9 @@ dist = "crates/rsdirstat/dist"
 filehash = false
 # Note: trunk's bundled JS minifier can't parse the wasm-bindgen glue, and the server
 # gzips all static assets at runtime, so `minify` is intentionally left off.
+
+[tools]
+# Pin wasm-opt, which optimizes the shipped bundle. Unpinned, trunk uses any wasm-opt on PATH
+# (whatever version that is) and otherwise downloads its own default, which changes with trunk's
+# version. version_131 is trunk 0.22.2's default, the trunk CI and releases install.
+wasm_opt = "version_131"

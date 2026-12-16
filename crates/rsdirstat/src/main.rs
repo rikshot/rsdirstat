@@ -11,9 +11,9 @@ use anyhow::{Context, Result};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use clap::Parser;
 use parking_lot::{Mutex, RwLock};
 use rust_embed::RustEmbed;
@@ -182,6 +182,22 @@ impl ScanPhase {
             Self::AwaitingStart { root } | Self::Running { root, .. } | Self::Done { root, .. } => Some(root),
         }
     }
+
+    /// Whether the page's Start button may start a scan (`start_scan`): only the one it waits for.
+    fn awaits_start(&self) -> bool {
+        matches!(self, Self::AwaitingStart { .. })
+    }
+
+    /// Whether a tab's Rescan may start a scan: only once one is done, of the same root.
+    fn can_rescan(&self) -> bool {
+        matches!(self, Self::Done { .. })
+    }
+
+    /// Whether a tab may start a scan of another path: from the picker, or once a scan is done, so
+    /// never while one runs, nor in place of the one that waits for Start.
+    fn can_scan_path(&self) -> bool {
+        matches!(self, Self::AwaitingPath | Self::Done { .. })
+    }
 }
 
 struct ScanState {
@@ -230,6 +246,14 @@ impl AppState {
 /// Listening on loopback keeps other machines out, and the checks of `Host`, `Origin` and
 /// `Sec-Fetch-Site` other websites, but neither stops another user of this machine, or another
 /// program, from connecting to the port.
+///
+/// A cookie isn't kept to its port: browsers send a host's cookies to every port on it, and count a
+/// page on another port of the same host as the same site, which `SameSite` lets through. So a page
+/// another server on 127.0.0.1 serves, another user's even, sends this session's cookie along with
+/// whatever it asks of this server, and that server is sent the cookie too whenever the browser asks
+/// it for anything. The API therefore wants its requests from this server's own origin, port and all
+/// (`is_own_origin`), and `Sec-Fetch-Site: same-origin`, not merely same-site. What the cookie can't
+/// do is keep the token from another local server the user browses to.
 struct Session {
     port: u16,
     token: String,
@@ -250,9 +274,12 @@ impl Session {
         })
     }
 
-    /// The address that starts the session in a browser.
+    /// The address that starts the session in a browser. By the IP the server listens on, not as
+    /// `localhost`: a browser tries that name's IPv6 address, `[::1]`, first, and the server doesn't
+    /// listen there. Another user of this machine could, on the same port, and the browser would
+    /// hand them the token.
     fn url(&self) -> String {
-        format!("http://localhost:{}/?token={}", self.port, self.token)
+        format!("http://127.0.0.1:{}/?token={}", self.port, self.token)
     }
 
     /// Whether `token` is this session's, compared in constant time.
@@ -274,6 +301,23 @@ impl Session {
             .flat_map(|value| value.split(';'))
             .filter_map(|cookie| cookie.trim().split_once('='))
             .any(|(name, value)| name == self.cookie && self.is_token(value))
+    }
+
+    /// Whether `origin`, an `Origin` header's value, is this server's own: `http://`, a name of
+    /// loopback the page could be open at (`127.0.0.1` as `url` says, or `localhost` or `[::1]` if
+    /// the user typed it), and this server's port. A page on another port is another server's, even
+    /// on 127.0.0.1. Compared exactly, as browsers write origins (lowercase, without a path).
+    fn is_own_origin(&self, origin: &str) -> bool {
+        let Some(authority) = origin.strip_prefix("http://") else {
+            return false;
+        };
+        let port = self.port.to_string();
+        ["127.0.0.1", "localhost", "[::1]"].iter().any(|host| {
+            authority.strip_prefix(host).is_some_and(|rest| {
+                // An origin leaves out its scheme's default port.
+                rest.strip_prefix(':') == Some(port.as_str()) || (rest.is_empty() && self.port == 80)
+            })
+        })
     }
 
     /// Whether `uri` carries the session's token, as the address that starts the session does.
@@ -340,10 +384,13 @@ async fn run_server(args: Args) -> Result<()> {
         },
     };
 
-    // Bind loopback only: the UI is always pointed at localhost, and the server exposes full
-    // directory listings plus arbitrary-path scans, so there's no reason to accept connections from
-    // other hosts on the network. Connections from this one need the session's token.
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+    // Bind loopback only: the UI is always pointed at 127.0.0.1 (see `Session::url`), and the
+    // server exposes full directory listings plus arbitrary-path scans, so there's no reason to
+    // accept connections from other hosts on the network. Connections from this one need the
+    // session's token.
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+        .await
+        .with_context(|| format!("can't listen on 127.0.0.1:{port}"))?;
     let actual_port = listener.local_addr()?.port();
     let state = Arc::new(AppState::new(phase, scan.into(), Session::new(actual_port)?));
 
@@ -353,11 +400,14 @@ async fn run_server(args: Args) -> Result<()> {
 
     let app = Router::new()
         .route("/ws", get(ws_handler))
-        .route("/start", get(start_handler))
+        .route("/start", post(start_handler))
         .route("/volumes", get(volumes_handler))
         // The API only, not the page the fallback serves, which is opened from wherever the user
         // opens it.
-        .route_layer(axum::middleware::from_fn(require_own_page))
+        .route_layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&state),
+            require_own_page,
+        ))
         .fallback(static_handler)
         .layer(axum::middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -365,12 +415,15 @@ async fn run_server(args: Args) -> Result<()> {
         ))
         .with_state(Arc::clone(&state))
         .layer(CompressionLayer::new())
-        .layer(axum::middleware::map_response(deny_framing))
-        .layer(axum::middleware::from_fn(require_loopback_host));
+        .layer(axum::middleware::from_fn(require_loopback_host))
+        // Outermost, so it covers `require_loopback_host`'s refusals too.
+        .layer(axum::middleware::map_response(security_headers));
 
+    // Before the address is printed: whoever reads it may stop the server at once.
+    let stop = StopSignals::listen()?;
     // Once there is a server to show it: a port that can't be had fails the start before any scan.
     if !wait {
-        start_scan(&state, None, |phase| matches!(phase, ScanPhase::AwaitingStart { .. }));
+        start_scan(&state, None, ScanPhase::awaits_start);
     }
     let url = state.session.url();
     eprintln!("Listening on {url}");
@@ -384,7 +437,7 @@ async fn run_server(args: Args) -> Result<()> {
             .ok()
     };
 
-    let server = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal(Arc::clone(&state)));
+    let server = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal(Arc::clone(&state), stop));
     serve_until_stopped(server, state.shutdown.subscribe(), DRAIN_GRACE).await?;
     Ok(())
 }
@@ -451,29 +504,29 @@ fn update_tab(state: &AppState, view: &mut ViewConfig) -> (Option<Bytes>, Option
 
     // Checked under the lock the layout is computed under, so a page always hears of a new scan
     // before it gets a layout of it (`ScanStart` clears the page).
-    let scan_start = (view.scan != tree.scans).then(|| {
-        view.scan = tree.scans;
+    let scan_start = (view.scan != tree.scans()).then(|| {
+        view.scan = tree.scans();
         view.view_root = None;
         Bytes::from(wire::ServerMessage::ScanStart.encode())
     });
     let (vw, vh) = view.viewport;
-    let Some(root_id) = tree.root_id.filter(|_| vw > 0.0 && vh > 0.0) else {
+    let Some(root_id) = tree.root_id().filter(|_| vw > 0.0 && vh > 0.0) else {
         return (scan_start, None);
     };
     let view_root = view
         .view_root
-        .filter(|id| tree.nodes.contains_key(id))
+        .filter(|id| tree.nodes().contains_key(id))
         .unwrap_or(root_id);
     let shown = Shown {
-        scan: tree.scans,
+        scan: tree.scans(),
         view_root,
-        changed: tree.nodes[&view_root].changed,
+        changed: tree.nodes()[&view_root].changed(),
         viewport: view.viewport,
         max_depth: view.max_depth,
         color_mode: view.color_mode,
         filter: view.filter.clone(),
         scan_done,
-        age_range: (view.color_mode == wire::ColorMode::Age).then_some(tree.mtime_range),
+        age_range: tree.mtime_range().filter(|_| view.color_mode == wire::ColorMode::Age),
     };
     if view.shown.as_ref() == Some(&shown) {
         return (scan_start, None);
@@ -486,8 +539,8 @@ fn update_tab(state: &AppState, view: &mut ViewConfig) -> (Option<Bytes>, Option
     };
     let layout = layout::compute_layout(&tree, view_root, vw, vh, &config, &mut view.filtered);
     let breadcrumb = tree.breadcrumb(view_root);
-    let dir_count = tree.nodes.len() as u32;
-    let partial = scan_done && !tree.complete;
+    let dir_count = u32::try_from(tree.nodes().len()).unwrap_or(u32::MAX);
+    let partial = scan_done && !tree.is_complete();
     drop(tree);
     view.layout_cost.record(locked.elapsed());
 
@@ -504,26 +557,63 @@ fn update_tab(state: &AppState, view: &mut ViewConfig) -> (Option<Bytes>, Option
     (scan_start, Some(wire::ServerMessage::Layout(payload).encode().into()))
 }
 
-async fn shutdown_signal(state: Arc<AppState>) {
-    let mut rx = state.shutdown.subscribe();
+/// The signals that stop the server from a terminal: Ctrl+C, and SIGTERM or, on Windows, Ctrl+Break
+/// (what a console sends a process group to stop it; the tests stop the server this way). Listened
+/// for from before the server prints its address, which is when a script or a test may send one.
+/// Until something listens for a signal, tokio has no handler installed for it, and the signal's
+/// default action ends the process on the spot: no clean shutdown, no cancelled scan, and in the
+/// tests no coverage data. Once listening, a signal that arrives before anything waits for it is
+/// kept for `recv`.
+struct StopSignals {
     #[cfg(unix)]
-    let terminate = async {
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("failed to install SIGTERM handler")
-            .recv()
-            .await;
-    };
-    // What a console sends a process group to stop it; the tests stop the server this way.
+    terminate: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    interrupt: tokio::signal::unix::Signal,
     #[cfg(windows)]
-    let terminate = async {
-        tokio::signal::windows::ctrl_break()
-            .expect("failed to install Ctrl+Break handler")
-            .recv()
-            .await;
-    };
+    ctrl_break: tokio::signal::windows::CtrlBreak,
+    #[cfg(windows)]
+    ctrl_c: tokio::signal::windows::CtrlC,
+}
+
+impl StopSignals {
+    fn listen() -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            Ok(Self {
+                terminate: signal(SignalKind::terminate()).context("can't listen for SIGTERM")?,
+                interrupt: signal(SignalKind::interrupt()).context("can't listen for Ctrl+C")?,
+            })
+        }
+        #[cfg(windows)]
+        {
+            use tokio::signal::windows::{ctrl_break, ctrl_c};
+            Ok(Self {
+                ctrl_break: ctrl_break().context("can't listen for Ctrl+Break")?,
+                ctrl_c: ctrl_c().context("can't listen for Ctrl+C")?,
+            })
+        }
+    }
+
+    /// Wait for one of them.
+    async fn recv(&mut self) {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = self.terminate.recv() => {},
+            _ = self.interrupt.recv() => {},
+        }
+        #[cfg(windows)]
+        tokio::select! {
+            _ = self.ctrl_break.recv() => {},
+            _ = self.ctrl_c.recv() => {},
+        }
+    }
+}
+
+async fn shutdown_signal(state: Arc<AppState>, mut stop: StopSignals) {
+    let mut rx = state.shutdown.subscribe();
     tokio::select! {
-        _ = terminate => {},
-        _ = tokio::signal::ctrl_c() => {},
+        () = stop.recv() => {},
         _ = rx.changed() => {},
     }
     // Signal all WS handlers to close
@@ -536,17 +626,17 @@ async fn shutdown_signal(state: Arc<AppState>) {
 }
 
 /// Start scanning, from `root` if given or else the current root, if `allowed` accepts the current
-/// phase. The check and the move to `Running` happen under one lock, so two requests can't both
-/// start a scan.
-fn start_scan(state: &Arc<AppState>, root: Option<PathBuf>, allowed: impl FnOnce(&ScanPhase) -> bool) {
+/// phase; whether it did. The check and the move to `Running` happen under one lock, so two requests
+/// can't both start a scan. A request refused returns before anything is spawned.
+fn start_scan(state: &Arc<AppState>, root: Option<PathBuf>, allowed: impl FnOnce(&ScanPhase) -> bool) -> bool {
     let cancel = Arc::new(AtomicBool::new(false));
     let path = {
         let mut phase = state.scan.phase.lock();
         if !allowed(&phase) {
-            return;
+            return false;
         }
         let Some(root) = root.or_else(|| phase.root().cloned()) else {
-            return;
+            return false;
         };
         *phase = ScanPhase::Running {
             root: root.clone(),
@@ -568,6 +658,7 @@ fn start_scan(state: &Arc<AppState>, root: Option<PathBuf>, allowed: impl FnOnce
             eprintln!("Scan error: {e:#}");
         }
     });
+    true
 }
 
 /// Apply one scan's events to the shared tree until it ends, then end its phase: `Done` at
@@ -639,7 +730,7 @@ fn relay_scan(
         let mut done = false;
         for event in events.drain(..) {
             if matches!(event, ScanEvent::ScanStart { .. }) {
-                replaced = Some(std::mem::take(&mut tree.nodes));
+                replaced = Some(tree.take_nodes());
             }
             done = matches!(event, ScanEvent::ScanDone { .. });
             tree.apply(event);
@@ -658,7 +749,7 @@ fn relay_scan(
     // Ended under the tree lock, so no tab lays out the final tree still marked as running. A scan
     // that never read its root (it stalled on it, or the scanner stopped) has nothing to show: back
     // to the picker, as for one that couldn't open it.
-    if tree.root_id.is_none() {
+    if tree.root_id().is_none() {
         drop(tree);
         return to_picker();
     }
@@ -683,22 +774,33 @@ fn relay_scan(
 #[allow_missing = true]
 struct Assets;
 
-/// Serve the embedded frontend. Unknown paths 404.
+/// Serve the embedded frontend. Unknown paths 404, and so do names that start with a dot: none of
+/// the page's do, and trunk leaves its lock file, `.trunk-lock`, in the bundle. Refused here rather
+/// than left out of the bundle, which rust-embed does only with a glob crate's worth of
+/// dependencies.
 async fn static_handler(uri: Uri) -> Response {
     let path = match uri.path().trim_start_matches('/') {
         "" => "index.html",
         p => p,
     };
+    if path.split('/').any(|name| name.starts_with('.')) {
+        return (StatusCode::NOT_FOUND, "Not Found").into_response();
+    }
     match Assets::get(path) {
         Some(content) => {
-            let policy = path
-                .ends_with(".html")
-                .then(|| HeaderValue::try_from(page_policy(&String::from_utf8_lossy(&content.data))));
+            let page = path.ends_with(".html");
+            let policy = page.then(|| HeaderValue::try_from(page_policy(&String::from_utf8_lossy(&content.data))));
             // Content-type is baked in at compile time by rust-embed's `mime-guess` feature.
             let mime = content.metadata.mimetype().to_owned();
             let mut response = ([(header::CONTENT_TYPE, mime)], content.data).into_response();
+            let headers = response.headers_mut();
             if let Some(Ok(policy)) = policy {
-                response.headers_mut().insert(header::CONTENT_SECURITY_POLICY, policy);
+                headers.insert(header::CONTENT_SECURITY_POLICY, policy);
+            }
+            // Never kept by the browser: a page belongs to this run of the server, whose session
+            // ends with it.
+            if page {
+                headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             }
             response
         }
@@ -706,11 +808,14 @@ async fn static_handler(uri: Uri) -> Response {
     }
 }
 
-/// The page's Content-Security-Policy. Scripts only from this server: the bundle, trunk's inline
-/// loader (allowed by its hash, so no other inline script runs) and the WebAssembly the bundle
-/// compiles; styles only from its stylesheet; no plugins, `<base>` or form posts; never in a frame
-/// (see `deny_framing`). Defence in depth: should markup ever get into the page, it can't run
-/// anything. Taken from the page being served, so it holds for whatever `trunk build` put in it.
+/// The page's Content-Security-Policy. Everything only from this server (`default-src`): its
+/// connections (the API, the WebSocket), and whatever else a page could load, images, fonts,
+/// frames, workers, of which it needs none. Scripts: the bundle, trunk's inline loader (allowed by
+/// its hash, so no other inline script runs) and the WebAssembly the bundle compiles; styles only
+/// from its stylesheet; no plugins, `<base>` or form posts; never in a frame (see
+/// `security_headers`). Defence in depth: should markup ever get into the page, it can't run
+/// anything, nor send anything elsewhere. Taken from the page being served, so it holds for
+/// whatever `trunk build` put in it.
 fn page_policy(html: &str) -> String {
     use sha2::Digest as _;
     let mut script_src = String::from("'self' 'wasm-unsafe-eval'");
@@ -721,8 +826,8 @@ fn page_policy(html: &str) -> String {
         script_src.push_str(&format!(" 'sha256-{hash}'"));
     }
     format!(
-        "script-src {script_src}; style-src 'self'; object-src 'none'; base-uri 'none'; \
-         form-action 'none'; frame-ancestors 'none'"
+        "default-src 'self'; script-src {script_src}; style-src 'self'; object-src 'none'; \
+         base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
     )
 }
 
@@ -745,8 +850,10 @@ fn inline_scripts(html: &str) -> Vec<&str> {
     scripts
 }
 
+/// Start the scan the server waits for (`--wait`), at the page's Start button. Only by a POST: a GET
+/// is what a link, an image or a prefetch asks for, which nothing should start a scan by.
 async fn start_handler(axum::extract::State(state): axum::extract::State<Arc<AppState>>) -> &'static str {
-    start_scan(&state, None, |phase| matches!(phase, ScanPhase::AwaitingStart { .. }));
+    start_scan(&state, None, ScanPhase::awaits_start);
     "ok"
 }
 
@@ -765,38 +872,46 @@ async fn require_loopback_host(request: axum::extract::Request, next: axum::midd
     next.run(request).await
 }
 
-/// Never shown in another site's frame: there the user's clicks on what looks like that site could
-/// be on this page instead (clickjacking), starting a scan or revealing a path. The page's own
-/// policy (`page_policy`) says so already.
-async fn deny_framing(mut response: Response) -> Response {
+/// What every response says, whatever answered it, a refusal too. Never shown in another site's
+/// frame: there the user's clicks on what looks like that site could be on this page instead
+/// (clickjacking), starting a scan or revealing a path; the page's own policy (`page_policy`) says
+/// so already. And never sniffed: a response is only what its `Content-Type` says, so a browser
+/// never takes the volume list, or an error's text, for a script or a page because of what's in
+/// them (names of folders and volumes, which anyone can pick).
+async fn security_headers(mut response: Response) -> Response {
     let headers = response.headers_mut();
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers
         .entry(header::CONTENT_SECURITY_POLICY)
         .or_insert(HeaderValue::from_static("frame-ancestors 'none'"));
     response
 }
 
+/// Upgrade to the WebSocket a tab holds while it's open. A page's messages are a few KB at most, and
+/// the protocol refuses one that unpacks to more than about 1 MiB, so a longer message, or a frame of
+/// one, is refused as it arrives: the library's own limits (64 MiB a message, 16 MiB a frame) would
+/// buffer that much for each before `ClientMessage::decode` refused it.
 async fn ws_handler(
     ws: WebSocketUpgrade,
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
 ) -> Response {
-    ws.on_upgrade(move |socket| handle_ws(socket, state))
+    ws.max_message_size(wire::MAX_CLIENT_MESSAGE)
+        .max_frame_size(wire::MAX_CLIENT_MESSAGE)
+        .on_upgrade(move |socket| handle_ws(socket, state))
 }
 
-/// Refuse a request without the session (see `Session`): its cookie, or its token in the address,
-/// which starts it in a browser and so gets the cookie. No path is served without, the page's bundle
-/// neither.
+/// Refuse a request without the session's cookie (see `Session`). No path is served without, the
+/// page's bundle neither. A GET with the session's token in its address is how a browser gets the
+/// cookie (`start_session`).
 async fn require_session(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
     let session = &state.session;
-    if session.in_query(request.uri()) {
-        let mut response = next.run(request).await;
-        response.headers_mut().insert(header::SET_COOKIE, session.set_cookie());
-        return response;
+    if request.method() == Method::GET && session.in_query(request.uri()) {
+        return start_session(session);
     }
     if !session.admits(request.headers()) {
         return (
@@ -808,12 +923,51 @@ async fn require_session(
     next.run(request).await
 }
 
+/// The answer to the address with the token: the session's cookie, and a page that goes straight
+/// on to the app's own, `/`. So the token doesn't stay in the address bar, where it's seen, and
+/// copied with the address, nor in the tab's history, where a refresh's page takes the place of the
+/// one it left. Not stored, so no cache keeps it either.
+///
+/// Not an HTTP redirect, which the browser counts as part of the navigation that led to it.
+/// rsdirstat opens the address from a file (`open_browser`), another site, and a `SameSite=Strict`
+/// cookie isn't sent on a navigation from another site, redirected or not: the page would be
+/// refused. The refresh is a navigation of its own, from this server's page, and the cookie goes
+/// with it.
+fn start_session(session: &Session) -> Response {
+    const PAGE: &str = "<!doctype html><meta charset=utf-8><meta http-equiv=refresh content=\"0;url=/\">\
+                        <title>rsdirstat</title><a href=\"/\">Open rsdirstat</a>";
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            ),
+            (header::SET_COOKIE, session.set_cookie()),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            // Nor sent on in the `Referer` of the page it goes to.
+            (header::REFERRER_POLICY, HeaderValue::from_static("no-referrer")),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(
+                    "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+                ),
+            ),
+        ],
+        PAGE,
+    )
+        .into_response()
+}
+
 /// Refuse an API request from another site's page, which could otherwise drive the server from the
 /// user's own browser: connect to ws://127.0.0.1, or start a scan. Such a page's requests don't
 /// carry the session's cookie (`SameSite=Strict`) either; this holds for a browser that would send
-/// it.
-async fn require_own_page(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    if !api_request_allowed(request.headers()) {
+/// it, and for a page on another port of this host, whose requests do carry it (see `Session`).
+async fn require_own_page(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if !api_request_allowed(request.headers(), &state.session) {
         return (StatusCode::FORBIDDEN, "request refused: not from this app's own page").into_response();
     }
     next.run(request).await
@@ -822,24 +976,19 @@ async fn require_own_page(request: axum::extract::Request, next: axum::middlewar
 /// Whether a request to an API endpoint (`/ws`, `/start`, `/volumes`) comes from this app's own
 /// page, a URL the user typed, or a non-browser client. Browsers label every request with
 /// `Sec-Fetch-Site`, so a page on another site can't reach these even where CORS wouldn't stop it
-/// (an `<img src=…/start>` carries no `Origin`); an `Origin`, when sent, must be loopback too.
-fn api_request_allowed(headers: &HeaderMap) -> bool {
+/// (an `<img src=…/volumes>` carries no `Origin`); an `Origin`, when sent, must be this server's.
+fn api_request_allowed(headers: &HeaderMap, session: &Session) -> bool {
     let origin_ok = headers
         .get(header::ORIGIN)
-        .is_none_or(|origin| origin.to_str().is_ok_and(origin_is_loopback));
+        .is_none_or(|origin| origin.to_str().is_ok_and(|origin| session.is_own_origin(origin)));
     let site_ok = headers
         .get("sec-fetch-site")
         .is_none_or(|site| matches!(site.as_bytes(), b"same-origin" | b"none"));
     origin_ok && site_ok
 }
 
-fn origin_is_loopback(origin: &str) -> bool {
-    let rest = origin.split_once("://").map_or(origin, |(_, r)| r);
-    authority_is_loopback(rest.split(['/', '?', '#']).next().unwrap_or(""))
-}
-
-/// Whether `authority` (`host[:port]`, as in a `Host` header or an origin) names this machine:
-/// `localhost` or a loopback IP.
+/// Whether `authority` (`host[:port]`, as in a `Host` header) names this machine: `localhost` or a
+/// loopback IP, on any port. An `Origin` must name this server's port too (`Session::is_own_origin`).
 fn authority_is_loopback(authority: &str) -> bool {
     let host = if let Some(after) = authority.strip_prefix('[') {
         after.split(']').next().unwrap_or("") // IPv6 literal: [host]:port
@@ -924,17 +1073,21 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
     // drive's MFT takes seconds to read) is told it started, so it shows it running instead of a
     // blank page. Otherwise its first layout follows the viewport it sends on connecting, and shows
     // the scan without being told it started.
-    let (waiting, scan) = {
+    //
+    // Off the async workers, as every wait for the tree's lock here is: a scan's relay holds it
+    // while it applies a batch of events, and through the totals of the whole tree as the scan
+    // ends, which take a while for millions of folders.
+    let (waiting, scan) = tokio::task::block_in_place(|| {
         let tree = state.scan.tree.read();
         let message = |message: wire::ServerMessage| Some(Message::Binary(message.encode().into()));
         let waiting = match *state.scan.phase.lock() {
             ScanPhase::AwaitingPath => Some(picker_mode()),
             ScanPhase::AwaitingStart { .. } => message(wire::ServerMessage::AwaitingStart),
-            ScanPhase::Running { .. } if tree.root_id.is_none() => message(wire::ServerMessage::ScanStart),
+            ScanPhase::Running { .. } if tree.root_id().is_none() => message(wire::ServerMessage::ScanStart),
             ScanPhase::Running { .. } | ScanPhase::Done { .. } => None,
         };
-        (waiting, tree.scans)
-    };
+        (waiting, tree.scans())
+    });
     if let Some(message) = waiting
         && socket.send(message).await.is_err()
     {
@@ -1007,19 +1160,25 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
     }
 }
 
-/// Reveal directory `dir_id`, or the file `name` inside it, in the platform file manager.
-fn reveal(state: &AppState, dir_id: u64, name: Option<&str>) {
-    let Some(mut path) = state.scan.tree.read().full_path(dir_id) else {
-        return;
-    };
-    if let Some(name) = name {
-        path.push(name);
-    }
-    // Waited for off the async workers (xdg-open can last as long as the file manager it opens),
-    // so the finished child is reaped instead of left a zombie for the life of the server.
-    if let Ok(mut child) = scanner::reveal::command(&path).spawn() {
-        std::thread::spawn(move || child.wait());
-    }
+/// Reveal directory `dir_id`, or the file `name` inside it, in the platform file manager. On the
+/// blocking pool, and not waited for: the path needs the tree's read lock, which a scan's relay can
+/// hold for a while (see `handle_ws`), and starting the file manager forks and execs.
+fn reveal(state: &Arc<AppState>, dir_id: u64, name: Option<String>) {
+    let state = Arc::clone(state);
+    tokio::task::spawn_blocking(move || {
+        let Some(mut path) = state.scan.tree.read().full_path(dir_id) else {
+            return;
+        };
+        if let Some(name) = name {
+            path.push(name);
+        }
+        // Waited for on a thread of its own (xdg-open can last as long as the file manager it
+        // opens), so the finished child is reaped instead of left a zombie for the life of the
+        // server, and shutdown, which waits for the blocking pool, doesn't wait for it.
+        if let Ok(mut child) = scanner::reveal::command(&path).spawn() {
+            std::thread::spawn(move || child.wait());
+        }
+    });
 }
 
 /// Set `slot` to `value`, returning whether that changed it. A page sends its toolbar's values
@@ -1061,20 +1220,17 @@ fn handle_client_message(state: &Arc<AppState>, view: &mut ViewConfig, data: &[u
             // `name` is attacker-controllable over the WS; only join a single, non-traversing
             // component so it can't escape the resolved directory with `..` or an absolute path.
             if is_safe_component(&name) {
-                reveal(state, dir_id, Some(&name));
+                reveal(state, dir_id, Some(name));
             }
             false
         }
         ClientMessage::Rescan => {
-            start_scan(state, None, |phase| matches!(phase, ScanPhase::Done { .. }));
+            start_scan(state, None, ScanPhase::can_rescan);
             false
         }
         ClientMessage::ScanPath { path } => {
-            // Only from the picker, or once the current scan is done (never mid-scan). A path that
-            // can't be scanned sends the page back to the picker (see `relay_scan`).
-            start_scan(state, Some(path.into()), |phase| {
-                matches!(phase, ScanPhase::AwaitingPath | ScanPhase::Done { .. })
-            });
+            // A path that can't be scanned sends the page back to the picker (see `relay_scan`).
+            start_scan(state, Some(path.into()), ScanPhase::can_scan_path);
             false
         }
         ClientMessage::Drawn { ms } => {
@@ -1124,7 +1280,8 @@ mod tests {
         let policy = page_policy(html);
         assert_eq!(
             policy,
-            "script-src 'self' 'wasm-unsafe-eval' 'sha256-nmdLyQ6u69OUSoW4i7ADiAWaKqSloTkmbl/K96XORko='; \
+            "default-src 'self'; \
+             script-src 'self' 'wasm-unsafe-eval' 'sha256-nmdLyQ6u69OUSoW4i7ADiAWaKqSloTkmbl/K96XORko='; \
              style-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; \
              frame-ancestors 'none'"
         );
@@ -1160,7 +1317,7 @@ mod tests {
         assert!(session.in_query(&uri(&format!("wait&token={token}"))));
         assert!(!session.in_query(&uri("token=nope")));
         assert!(!session.in_query(&"/".parse().unwrap()));
-        assert!(session.url().ends_with(&format!(":4242/?token={token}")));
+        assert_eq!(session.url(), format!("http://127.0.0.1:4242/?token={token}"));
         let cookie = session.set_cookie();
         let cookie = cookie.to_str().unwrap();
         assert!(cookie.starts_with(&format!("rsdirstat-4242={token};")), "{cookie}");
@@ -1350,6 +1507,87 @@ mod tests {
         );
     }
 
+    /// Which phases each way of starting a scan starts one from: the Start button only the scan that
+    /// waits for it, Rescan only a finished scan, a new path the picker or a finished scan. None
+    /// starts one while a scan runs.
+    #[test]
+    fn scans_start_only_from_the_phases_their_requests_allow() {
+        let root = PathBuf::from("/root");
+        let phases = [
+            ScanPhase::AwaitingPath,
+            ScanPhase::AwaitingStart { root: root.clone() },
+            ScanPhase::Running {
+                root: root.clone(),
+                cancel: Arc::default(),
+                started: Instant::now(),
+            },
+            ScanPhase::Done {
+                root,
+                took: Duration::ZERO,
+            },
+        ];
+        let allowed = |rule: fn(&ScanPhase) -> bool| phases.iter().map(rule).collect::<Vec<_>>();
+        // Waiting for a path, waiting for Start, running, done.
+        assert_eq!(allowed(ScanPhase::awaits_start), [false, true, false, false]);
+        assert_eq!(allowed(ScanPhase::can_rescan), [false, false, false, true]);
+        assert_eq!(allowed(ScanPhase::can_scan_path), [true, false, false, true]);
+    }
+
+    /// While a scan runs, a tab's Rescan or new path, or the Start button, leaves it running and
+    /// starts nothing. A refused request returns before it spawns anything: this test has no runtime
+    /// to spawn on, and would panic.
+    #[test]
+    fn requests_to_scan_are_refused_while_a_scan_runs() {
+        let (state, cancel) = running("/root", Instant::now());
+        let state = Arc::new(state);
+        let mut view = ViewConfig::default();
+        for message in [ClientMessage::Rescan, ClientMessage::ScanPath { path: "/other".into() }] {
+            assert!(!handle_client_message(&state, &mut view, &message.encode()));
+        }
+        assert!(!start_scan(&state, None, ScanPhase::awaits_start));
+        let ScanPhase::Running {
+            root, cancel: running, ..
+        } = &*state.scan.phase.lock()
+        else {
+            panic!("the scan should still be running");
+        };
+        assert_eq!(root, &PathBuf::from("/root"));
+        assert!(Arc::ptr_eq(running, &cancel), "the same scan");
+        assert!(!cancel.load(Ordering::Relaxed), "not cancelled");
+    }
+
+    /// Two requests to start the scan that waits for Start, at the same moment (two tabs' buttons,
+    /// say): only one starts it, since the phase is checked and moved under one lock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_one_of_two_simultaneous_starts_starts_a_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let waiting = ScanPhase::AwaitingStart {
+            root: dir.path().to_path_buf(),
+        };
+        let state = Arc::new(AppState::new(waiting, ScanOptions::default(), session()));
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let requests = [(); 2].map(|()| {
+            let (state, barrier) = (Arc::clone(&state), Arc::clone(&barrier));
+            tokio::task::spawn_blocking(move || {
+                barrier.wait();
+                start_scan(&state, None, ScanPhase::awaits_start)
+            })
+        });
+        let mut started = 0;
+        for request in requests {
+            started += usize::from(request.await.unwrap());
+        }
+        assert_eq!(started, 1);
+
+        // The scan of an empty folder ends at once; it reads the folder before the test removes it.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while matches!(*state.scan.phase.lock(), ScanPhase::Running { .. }) {
+            assert!(Instant::now() < deadline, "the scan should end");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(matches!(*state.scan.phase.lock(), ScanPhase::Done { .. }));
+    }
+
     /// Shutdown doesn't wait for ever on a request stuck in a syscall.
     #[tokio::test]
     async fn shutdown_gives_up_on_requests_that_never_finish() {
@@ -1380,18 +1618,44 @@ mod tests {
         }
     }
 
+    /// The page's own origin passes, under any name of loopback it could be open at, and on this
+    /// server's port only.
     #[test]
-    fn loopback_origins_are_allowed() {
-        for origin in [
-            "http://localhost:8080",
-            "http://LOCALHOST",
-            "http://127.0.0.1:3000",
-            "http://127.1.2.3",
-            "http://[::1]:8080",
-            "http://[::ffff:127.0.0.1]",
-        ] {
-            assert!(origin_is_loopback(origin), "{origin} should be allowed");
+    fn only_this_servers_own_origin_is_allowed() {
+        let session = session();
+        for origin in ["http://127.0.0.1:4242", "http://localhost:4242", "http://[::1]:4242"] {
+            assert!(session.is_own_origin(origin), "{origin} should be allowed");
         }
+        for origin in [
+            // Another server's page, on this machine.
+            "http://127.0.0.1:4243",
+            "http://localhost:8080",
+            "http://[::1]:42420",
+            "http://127.0.0.1:424",
+            "http://127.0.0.1",
+            "http://127.1.2.3:4242",
+            "http://[::ffff:7f00:1]:4242",
+            // Not loopback at all.
+            "http://127.0.0.1.attacker.example:4242",
+            "http://127.0.0.1:4242.attacker.example",
+            "http://localhost.attacker.example:4242",
+            "http://example.com",
+            "http://192.168.1.10:4242",
+            "http://[::2]:4242",
+            // Not as a browser writes an origin.
+            "https://127.0.0.1:4242",
+            "http://127.0.0.1:4242/",
+            "127.0.0.1:4242",
+            "null",
+            "",
+        ] {
+            assert!(!session.is_own_origin(origin), "{origin} should be refused");
+        }
+        // An origin leaves out the default port.
+        let on_80 = Session::new(80).unwrap();
+        assert!(on_80.is_own_origin("http://127.0.0.1"));
+        assert!(on_80.is_own_origin("http://localhost:80"));
+        assert!(!on_80.is_own_origin("http://127.0.0.1:8080"));
     }
 
     #[test]
@@ -1419,33 +1683,17 @@ mod tests {
             }
             headers
         };
-        assert!(
-            api_request_allowed(&headers(&[])),
-            "non-browser clients send neither header"
-        );
-        assert!(api_request_allowed(&headers(&[
+        let session = session();
+        let allowed = |pairs| api_request_allowed(&headers(pairs), &session);
+        assert!(allowed(&[]), "non-browser clients send neither header");
+        assert!(allowed(&[
             ("sec-fetch-site", "same-origin"),
-            ("origin", "http://localhost:8080"),
-        ])));
-        assert!(api_request_allowed(&headers(&[("sec-fetch-site", "none")])));
-        assert!(!api_request_allowed(&headers(&[("sec-fetch-site", "cross-site")])));
-        assert!(!api_request_allowed(&headers(&[("sec-fetch-site", "same-site")])));
-        assert!(!api_request_allowed(&headers(&[("origin", "http://attacker.example")])));
-    }
-
-    #[test]
-    fn non_loopback_origins_are_rejected() {
-        for origin in [
-            "http://127.0.0.1.attacker.example",
-            "http://127.0.0.1.attacker.example:8080",
-            "https://localhost.attacker.example",
-            "http://example.com",
-            "http://192.168.1.10:8080",
-            "http://[::2]",
-            "null",
-            "",
-        ] {
-            assert!(!origin_is_loopback(origin), "{origin} should be rejected");
-        }
+            ("origin", "http://127.0.0.1:4242"),
+        ]));
+        assert!(allowed(&[("sec-fetch-site", "none")]));
+        assert!(!allowed(&[("sec-fetch-site", "cross-site")]));
+        assert!(!allowed(&[("sec-fetch-site", "same-site")]));
+        assert!(!allowed(&[("origin", "http://attacker.example")]));
+        assert!(!allowed(&[("origin", "http://127.0.0.1:4243")]), "another port");
     }
 }

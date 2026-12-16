@@ -2,8 +2,8 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-use common::{TestServer, create_test_dir, wait_for_scan_done};
-use playwright_rs::{Animations, ScreenshotAssertionOptions, expect_page};
+use common::{TestServer, create_named_test_dir, wait_for_scan_done};
+use playwright_rs::{Animations, Locator, ScreenshotAssertionOptions, expect_page};
 
 /// Set to re-record the baselines instead of comparing against them (the "Update visual baselines"
 /// workflow sets it on each OS's runner).
@@ -25,11 +25,16 @@ fn baseline_path(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn screenshot_options(update: bool) -> ScreenshotAssertionOptions {
+/// How a screenshot may differ from its baseline. Nothing on the page changes from run to run but
+/// the scan's time in the status bar, which `mask` covers, so the tolerance is for the renderer
+/// alone: a few anti-aliased edges, never a missing strip of the page (a folder's header is some
+/// 300 × 18 pixels). Playwright's default per-pixel threshold, and a hundred pixels that pass it.
+fn screenshot_options(update: bool, mask: Vec<Locator>) -> ScreenshotAssertionOptions {
     ScreenshotAssertionOptions::builder()
-        .max_diff_pixel_ratio(0.02)
-        .threshold(0.3)
+        .max_diff_pixels(100)
+        .threshold(0.2)
         .animations(Animations::Disabled)
+        .mask(mask)
         .update_snapshots(update)
         .build()
 }
@@ -37,6 +42,9 @@ fn screenshot_options(update: bool) -> ScreenshotAssertionOptions {
 /// Scan a fixed test tree, render it in `browser` at the given viewport, and
 /// assert the treemap matches `snapshot`. Traced (retain-on-failure) under a
 /// `<browser>-<case>` label, so the label always tracks the browser it ran under.
+///
+/// The tree is scanned from a folder with a fixed name, so the breadcrumb shows the same root in
+/// every run.
 async fn run_visual(
     browser: &str,
     width: u32,
@@ -55,8 +63,8 @@ async fn run_visual(
         );
     }
 
-    let dir = create_test_dir();
-    let server = TestServer::start(dir.path());
+    let (_dir, root) = create_named_test_dir();
+    let server = TestServer::start(&root);
     let (_pw, browser_handle) = common::launch(browser).await;
     let page = common::new_page(&browser_handle, width, height).await;
 
@@ -64,8 +72,10 @@ async fn run_visual(
     common::with_trace(&page, &label, async {
         page.goto(&server.url, None).await?;
         wait_for_scan_done(&page).await;
+        // The status bar says how long the scan took.
+        let mask = vec![page.locator("#status")];
         expect_page(&page)
-            .to_have_screenshot(&baseline, Some(screenshot_options(update)))
+            .to_have_screenshot(&baseline, Some(screenshot_options(update, mask)))
             .await?;
         Ok::<(), Box<dyn std::error::Error>>(())
     })

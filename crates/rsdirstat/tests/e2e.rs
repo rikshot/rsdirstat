@@ -1,8 +1,9 @@
 mod common;
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
 use std::panic::AssertUnwindSafe;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use common::{
@@ -12,6 +13,7 @@ use futures_util::future::LocalBoxFuture;
 use futures_util::{FutureExt, StreamExt};
 use playwright_rs::expect;
 use playwright_rs::protocol::{HoverOptions, Position, WaitForOptions};
+use rsdirstat_protocol::format_size;
 
 /// Run `f` on a new page in Chromium, traced under `chromium-<case>`; `f` navigates it. The page's
 /// Content-Security-Policy must have blocked nothing.
@@ -91,23 +93,43 @@ async fn breadcrumb_shows_root(page: &playwright_rs::Page) {
     );
 }
 
-async fn toolbar_elements_visible(page: &playwright_rs::Page) {
-    assert!(page.locator("#toolbar").is_visible().await.unwrap());
-    assert!(page.locator("#breadcrumb-bar").is_visible().await.unwrap());
-    assert!(page.locator("#treemap").is_visible().await.unwrap());
-    assert!(page.locator("#depth").is_visible().await.unwrap());
-    assert!(page.locator("#color-mode").is_visible().await.unwrap());
+/// The total size the status bar shows, as its `5 dirs in 0.1s — 16.5 MiB` does.
+async fn status_total(page: &playwright_rs::Page) -> String {
+    let status = text(page, "#status").await;
+    match status.split(" — ").nth(1) {
+        Some(total) => total.to_string(),
+        None => panic!("the status shows no total: {status}"),
+    }
 }
 
-async fn depth_selector_changes_value(page: &playwright_rs::Page) {
+/// The size of the test tree's files that `keep` keeps, as the page shows it.
+fn shown_size(keep: impl Fn(&str, u64) -> bool) -> String {
+    format_size(common::test_files_size(keep))
+}
+
+async fn toolbar_elements_visible(page: &playwright_rs::Page) {
+    for selector in ["#toolbar", "#breadcrumb-bar", "#treemap", "#depth", "#color-mode"] {
+        assert!(
+            page.locator(selector).is_visible().await.unwrap(),
+            "{selector} should be visible"
+        );
+    }
+}
+
+async fn depth_selector_changes_layout(page: &playwright_rs::Page) {
     let depth = page.locator("#depth");
     assert_eq!(depth.input_value(None).await.unwrap(), "6");
+    let canvas = page.locator("#treemap");
+    let initial = canvas.screenshot(None).await.unwrap();
 
     let before = layout_seq(page).await;
     depth.select_option("1", None).await.unwrap();
     wait_for_layout_after(page, before).await;
 
-    assert_eq!(depth.input_value(None).await.unwrap(), "1");
+    // Not just the select's value, which picking an option sets whatever the server does: at depth
+    // 1 the top folders are drawn without what is inside them.
+    let after = canvas.screenshot(None).await.unwrap();
+    assert_ne!(initial, after, "changing the depth should change the treemap");
 }
 
 async fn color_mode_changes_layout(page: &playwright_rs::Page) {
@@ -134,19 +156,26 @@ async fn filter_by_extension(page: &playwright_rs::Page) {
     let filtered = canvas.screenshot(None).await.unwrap();
     assert_ne!(initial, filtered, "extension filter should change the treemap");
     // The total, and so each rect's share in the tooltip, counts only the matching files: the
-    // three .rs files, 9 MB of the 17.3 MB.
-    let status = text(page, "#status").await;
-    assert!(status.contains("— 8.58 MiB"), "filtered total: {status}");
+    // three .rs files.
+    assert_eq!(
+        status_total(page).await,
+        shown_size(|name, _| name.ends_with(".rs")),
+        "the total with the extension filter"
+    );
 
     let before = layout_seq(page).await;
     page.locator("#filter-clear").click(None).await.unwrap();
     wait_for_layout_after(page, before).await;
 
-    assert!(filter_ext.input_value(None).await.unwrap().is_empty());
+    let ext = filter_ext.input_value(None).await.unwrap();
+    assert!(ext.is_empty(), "Clear should empty the extension filter: {ext:?}");
     let cleared = canvas.screenshot(None).await.unwrap();
     assert_eq!(initial, cleared, "clearing the filter should restore the treemap");
-    let status = text(page, "#status").await;
-    assert!(status.contains("— 16.5 MiB"), "total: {status}");
+    assert_eq!(
+        status_total(page).await,
+        shown_size(|_, _| true),
+        "the total once cleared"
+    );
 }
 
 async fn filter_by_name(page: &playwright_rs::Page) {
@@ -159,6 +188,11 @@ async fn filter_by_name(page: &playwright_rs::Page) {
 
     let filtered = canvas.screenshot(None).await.unwrap();
     assert_ne!(initial, filtered, "name filter should change the treemap");
+    assert_eq!(
+        status_total(page).await,
+        shown_size(|name, _| name.contains("main")),
+        "the total with the name filter"
+    );
 }
 
 async fn filter_by_min_size(page: &playwright_rs::Page) {
@@ -166,11 +200,17 @@ async fn filter_by_min_size(page: &playwright_rs::Page) {
     let initial = canvas.screenshot(None).await.unwrap();
 
     let before = layout_seq(page).await;
+    // In MiB, the unit the page starts with.
     page.locator("#filter-min").fill("3", None).await.unwrap();
     wait_for_layout_after(page, before).await;
 
     let filtered = canvas.screenshot(None).await.unwrap();
     assert_ne!(initial, filtered, "size filter should change the treemap");
+    assert_eq!(
+        status_total(page).await,
+        shown_size(|_, size| size >= 3 << 20),
+        "the total with the size filter"
+    );
 }
 
 /// Stepping the size filter with its arrow keys sends the filter once the stepping pauses, not at
@@ -242,10 +282,8 @@ fn path_ending(parts: &[&str]) -> String {
 }
 
 async fn canvas_height(page: &playwright_rs::Page) -> f64 {
-    page.evaluate_value("() => document.querySelector('#treemap').clientHeight")
+    page.evaluate("() => document.querySelector('#treemap').clientHeight", ())
         .await
-        .unwrap()
-        .parse()
         .unwrap()
 }
 
@@ -308,7 +346,7 @@ async fn breadcrumb_click_navigates_back(page: &playwright_rs::Page) {
     let deep_text = text(page, "#crumbs").await;
 
     let before = layout_seq(page).await;
-    page.locator("#crumbs span:first-child").click(None).await.unwrap();
+    page.locator("#crumbs button:first-child").click(None).await.unwrap();
     wait_for_layout_after(page, before).await;
 
     let back_text = text(page, "#crumbs").await;
@@ -327,7 +365,10 @@ async fn picker_volume_click_starts_scan(page: &playwright_rs::Page) {
 }
 
 async fn picker_has_volume_details(page: &playwright_rs::Page) {
-    assert!(page.locator("#picker").is_visible().await.unwrap());
+    assert!(
+        page.locator("#picker").is_visible().await.unwrap(),
+        "the page should open on the picker"
+    );
     // The cards arrive with the page's `/volumes` request, after the picker itself.
     page.locator(".volume-card")
         .first()
@@ -361,36 +402,50 @@ fn leaf_dir() -> tempfile::TempDir {
     dir
 }
 
-async fn rescan_button_works(page: &playwright_rs::Page) {
+/// Rescan reads the disk again: a file written after the first scan counts in the new total.
+async fn rescan_reads_the_disk_again(page: &playwright_rs::Page, root: &Path) {
     let rescan = page.locator("#rescan");
     let classes = rescan.evaluate::<String>("el => el.className", ()).await.unwrap();
     assert!(!classes.contains("hidden"), "rescan should be visible: {classes}");
+    assert_eq!(status_total(page).await, shown_size(|_, _| true), "the total before");
 
+    const ADDED: u64 = 1_000_000;
+    std::fs::write(root.join("docs").join("added.bin"), vec![0u8; ADDED as usize]).unwrap();
     let before = layout_seq(page).await;
     rescan.click(None).await.unwrap();
     wait_for_layout_after(page, before).await;
 
-    let status = text(page, "#status").await;
-    assert!(status.contains(" dirs in "), "after rescan: {status}");
+    assert_eq!(
+        status_total(page).await,
+        format_size(common::test_files_size(|_, _| true) + ADDED),
+        "the total after a file was added and the folder rescanned"
+    );
 }
 
 /// The frontend's own checks of its logic and codec, run as WebAssembly in the browser.
 async fn wasm_self_checks(page: &playwright_rs::Page) {
-    let result = page
-        .evaluate_value(
-            "() => { const r = window.wasmBindings.runBrowserTests(); return r.failed === 0 ? `PASS ${r.total}` : `FAIL ${r.failed}/${r.total}: ${r.failures.join('; ')}`; }",
+    let (total, failures): (u32, Vec<String>) = page
+        .evaluate(
+            "() => { const r = window.wasmBindings.runBrowserTests(); return [r.total, r.failures]; }",
+            (),
         )
         .await
         .unwrap();
-
-    assert!(result.starts_with("PASS"), "wasm self-checks failed: {result}");
+    assert!(total > 0, "the frontend ran no self-checks");
+    assert!(
+        failures.is_empty(),
+        "{} of the frontend's {total} self-checks failed: {}",
+        failures.len(),
+        failures.join("; ")
+    );
 }
 
-/// A case of the cross-browser suite: `run` on the page of a finished scan of `fixture()`.
+/// A case of the cross-browser suite: `run` on the page of a finished scan of `fixture()`, given
+/// the scanned folder too.
 struct Case {
     name: &'static str,
     fixture: fn() -> tempfile::TempDir,
-    run: for<'a> fn(&'a playwright_rs::Page) -> LocalBoxFuture<'a, ()>,
+    run: for<'a> fn(&'a playwright_rs::Page, &'a Path) -> LocalBoxFuture<'a, ()>,
 }
 
 /// How many cases run at once in one browser.
@@ -425,7 +480,8 @@ async fn run_cases(browser_name: &str) {
 }
 
 /// Run one case; whether it passed, which includes the page's Content-Security-Policy having
-/// blocked nothing. Its panic message is printed as usual.
+/// blocked nothing. A failure is printed with the case's name: the panic's own report names only
+/// the test, and every case of the browser runs in it, at once.
 async fn run_case(browser: &playwright_rs::Browser, browser_name: &str, case: &Case) -> bool {
     let fixture = case.fixture;
     // Creating the files and starting the server block, so off this thread, which runs every case.
@@ -438,37 +494,46 @@ async fn run_case(browser: &playwright_rs::Browser, browser_name: &str, case: &C
     .unwrap();
     let page = common::new_page(browser, 1280, 720).await;
     let label = common::trace_label(browser_name, case.name);
-    let passed = AssertUnwindSafe(common::with_trace_unit(&page, &label, async {
+    let outcome = AssertUnwindSafe(common::with_trace_unit(&page, &label, async {
         page.goto(&server.url, None).await.unwrap();
         wait_for_scan_done(&page).await;
-        (case.run)(&page).await;
+        (case.run)(&page, dir.path()).await;
         common::assert_no_csp_violations(&page).await;
     }))
     .catch_unwind()
-    .await
-    .is_ok();
-    if !passed {
-        eprintln!("case {} failed in {browser_name}", case.name);
+    .await;
+    if let Err(payload) = &outcome {
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("(a panic without a message)");
+        eprintln!("case {} failed in {browser_name}: {message}", case.name);
     }
     if let Ok(context) = page.context() {
         let _ = context.close().await;
     }
-    drop((server, dir));
-    passed
+    // Stopping the server waits for it to exit, up to 10s, and removing the folder blocks too: off
+    // this thread, like starting them.
+    tokio::task::spawn_blocking(move || drop((server, dir))).await.unwrap();
+    outcome.is_ok()
 }
 
 /// The cross-browser suite: one test per browser, `e2e_<browser>` (CI selects them by the `e2e`
 /// prefix), running every case listed here (see `run_cases`). A case runs against
-/// `create_test_dir()` unless it names another fixture with `in`.
+/// `create_test_dir()` unless it names another fixture with `in`. Its function takes the page,
+/// and the scanned folder too if the case says `(root)`.
 macro_rules! browser_tests {
     (@fixture) => { create_test_dir };
     (@fixture $fixture:ident) => { $fixture };
-    ($($name:ident => $case:ident $(in $fixture:ident)?),* $(,)?) => {
+    (@run $case:ident) => { |page, _| Box::pin($case(page)) };
+    (@run $case:ident $root:ident) => { |page, $root| Box::pin($case(page, $root)) };
+    ($($name:ident => $case:ident $(($root:ident))? $(in $fixture:ident)?),* $(,)?) => {
         const CASES: &[Case] = &[$(
             Case {
                 name: stringify!($name),
                 fixture: browser_tests!(@fixture $($fixture)?),
-                run: |page| Box::pin($case(page)),
+                run: browser_tests!(@run $case $($root)?),
             },
         )*];
 
@@ -494,7 +559,7 @@ browser_tests! {
     status_bar => status_bar_shows_scan_results,
     breadcrumb => breadcrumb_shows_root,
     toolbar => toolbar_elements_visible,
-    depth => depth_selector_changes_value,
+    depth => depth_selector_changes_layout,
     color_mode => color_mode_changes_layout,
     filter_ext => filter_by_extension,
     filter_name => filter_by_name,
@@ -506,7 +571,7 @@ browser_tests! {
     navigate => click_navigates_into_directory,
     breadcrumb_back => breadcrumb_click_navigates_back,
     click_leaf_dir => click_navigates_into_directory in leaf_dir,
-    rescan => rescan_button_works,
+    rescan => rescan_reads_the_disk_again(root),
     reload => reload_keeps_treemap_in_sync_with_toolbar,
     // In-browser unit checks of the actual wasm exports.
     wasm_self_checks => wasm_self_checks,
@@ -570,8 +635,14 @@ async fn e2e_layouts_stay_behind_the_picker() {
         let before = layout_seq(page).await;
         resize(page).await;
         wait_for_layout_after(page, before).await;
-        assert!(page.locator("#picker").is_visible().await.unwrap());
-        assert!(!page.locator("#treemap-view").is_visible().await.unwrap());
+        assert!(
+            page.locator("#picker").is_visible().await.unwrap(),
+            "the picker should still show after the layout"
+        );
+        assert!(
+            !page.locator("#treemap-view").is_visible().await.unwrap(),
+            "the layout should not bring the treemap back over the picker"
+        );
     })
     .await;
 }
@@ -590,7 +661,10 @@ async fn e2e_failed_rescan_keeps_the_picker() {
         page.locator(".volume-card").first().wait_for(visible()).await.unwrap();
         resize(page).await;
         assert_no_layout_after(page, 0, "a reloaded tab got a layout while the server waits for a path").await;
-        assert!(!page.locator("#treemap-view").is_visible().await.unwrap());
+        assert!(
+            !page.locator("#treemap-view").is_visible().await.unwrap(),
+            "the reloaded tab should stay on the picker"
+        );
     })
     .await;
 }
@@ -603,7 +677,7 @@ async fn e2e_wait_mode_start_button_starts_scan() {
     let server = TestServer::start_waiting(dir.path());
     in_chromium("wait_mode_start_button_starts_scan", async |page| {
         page.goto(&server.url, None).await.unwrap();
-        let start = page.locator("#status button");
+        let start = page.locator("#start");
         start
             .wait_for(visible())
             .await
@@ -635,27 +709,90 @@ fn server_stops_promptly_mid_scan() {
     );
 }
 
-/// A TCP connection to the server.
+/// A server stopped as soon as it prints its address exits cleanly too: it listens for the signals
+/// before it says where it listens. Until it does, a signal's default action ends it on the spot.
+#[test]
+fn server_stops_cleanly_right_after_starting() {
+    for _ in 0..5 {
+        let mut server = TestServer::start_picker();
+        let status = server.stop();
+        assert!(status.success(), "the server should exit cleanly: {status}");
+    }
+}
+
+/// A port that can't be had stops the server before it starts, with the address it couldn't listen
+/// on: with `--port`, the user's to fix.
+#[test]
+fn server_names_the_address_it_cannot_listen_on() {
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port().to_string();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_rsdirstat"))
+        .args(["--no-open", "--port", &port])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!("can't listen on 127.0.0.1:{port}")),
+        "{stderr}"
+    );
+}
+
+/// A TCP connection to the server. Reads give up after 10 seconds, so a server that never answers,
+/// or keeps a connection open it should have closed, fails the test that reads rather than hanging
+/// it until nextest's own timeout, which says nothing about why.
 fn connect(server: &TestServer) -> TcpStream {
-    TcpStream::connect(("127.0.0.1", server.port())).unwrap()
+    let stream = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream
+}
+
+/// Ask for the WebSocket a tab holds, with the session's cookie and `headers` (an `Origin`, say)
+/// besides the handshake's own. The connection, and the status line of the answer: `HTTP/1.1 101 …`
+/// if the server took it.
+fn upgrade(server: &TestServer, headers: &[(&str, &str)]) -> (TcpStream, String) {
+    let mut stream = connect(server);
+    let mut request = format!(
+        "GET /ws HTTP/1.1\r\nHost: {}\r\nCookie: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n",
+        server.authority(),
+        server.cookie(),
+    );
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut status = String::new();
+    BufReader::new(&stream).read_line(&mut status).unwrap();
+    (stream, status)
 }
 
 /// Open the WebSocket a tab holds while it is open. Dropping the stream closes it, as closing the
 /// tab does.
 fn open_tab(server: &TestServer) -> TcpStream {
-    let mut stream = connect(server);
-    write!(
-        stream,
-        "GET /ws HTTP/1.1\r\nHost: {}\r\nCookie: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
-         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
-        server.authority(),
-        server.cookie(),
-    )
-    .unwrap();
-    let mut status = String::new();
-    BufReader::new(&stream).read_line(&mut status).unwrap();
+    let (stream, status) = upgrade(server, &[]);
     assert!(status.starts_with("HTTP/1.1 101"), "WebSocket refused: {status}");
     stream
+}
+
+/// A tab's messages are a few KB at most. One longer than the protocol would ever take is refused as
+/// soon as its frame's header says how long it is, before the server reads, let alone buffers, it.
+#[test]
+fn server_refuses_an_oversized_websocket_message() {
+    let server = TestServer::start_picker();
+    let mut tab = open_tab(&server);
+    // A final binary frame, masked as a client's must be (by a key of 0, which leaves it as it is),
+    // with a 64-bit length a byte over the limit. Its payload is never sent.
+    let length = rsdirstat_protocol::MAX_CLIENT_MESSAGE as u64 + 1;
+    let mut header = vec![0x82, 0x80 | 127];
+    header.extend(length.to_be_bytes());
+    header.extend([0; 4]);
+    tab.write_all(&header).unwrap();
+    tab.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    // Whatever the server sent before (the picker message, a close frame), then the end.
+    let closed = tab.read_to_end(&mut Vec::new());
+    assert!(closed.is_ok(), "the server should close the connection: {closed:?}");
 }
 
 /// The server exits a few seconds after its last tab closes, but not when a tab reloads: that
@@ -688,10 +825,12 @@ fn server_exits_after_its_last_tab_closes() {
     );
 }
 
-/// Send a raw GET with the given extra headers and return the status code. `host` overrides the
-/// `Host` header. It carries the session's cookie, unless `headers` give a `Cookie` of their own.
-fn http_status(server: &TestServer, path: &str, host: Option<&str>, headers: &[(&str, &str)]) -> u16 {
-    http_response(server, path, host, headers)
+/// Send a raw request for `target` with the given extra headers and return the status code. The
+/// target is a path, which is asked for by GET, or a method and a path (`POST /start`). `host`
+/// overrides the `Host` header. It carries the session's cookie, unless `headers` give a `Cookie` of
+/// their own.
+fn http_status(server: &TestServer, target: &str, host: Option<&str>, headers: &[(&str, &str)]) -> u16 {
+    http_response(server, target, host, headers)
         .split(' ')
         .nth(1)
         .unwrap_or("0")
@@ -699,14 +838,18 @@ fn http_status(server: &TestServer, path: &str, host: Option<&str>, headers: &[(
         .unwrap()
 }
 
-/// The response to a GET of `path`, as text (lossy, as a body needn't be), with the session's cookie
-/// as `http_status` sends it.
-fn http_response(server: &TestServer, path: &str, host: Option<&str>, headers: &[(&str, &str)]) -> String {
+/// The response to a request for `target`, as text (lossy, as a body needn't be), made as
+/// `http_status` makes it.
+fn http_response(server: &TestServer, target: &str, host: Option<&str>, headers: &[(&str, &str)]) -> String {
     let mut stream = connect(server);
+    let (method, path) = target.split_once(' ').unwrap_or(("GET", target));
     let mut request = format!(
-        "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
         host.unwrap_or(server.authority())
     );
+    if method != "GET" {
+        request.push_str("Content-Length: 0\r\n");
+    }
     if !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("cookie")) {
         request.push_str(&format!("Cookie: {}\r\n", server.cookie()));
     }
@@ -735,7 +878,7 @@ fn server_refuses_requests_for_another_host() {
         .find_map(|line| line.strip_prefix("content-security-policy: "))
         .unwrap_or_else(|| panic!("no content-security-policy: {page}"));
     assert!(
-        policy.starts_with("script-src 'self' 'wasm-unsafe-eval' 'sha256-"),
+        policy.starts_with("default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'sha256-"),
         "{policy}"
     );
     assert!(policy.ends_with("frame-ancestors 'none'"), "{policy}");
@@ -754,17 +897,26 @@ fn server_refuses_requests_for_another_host() {
         assert_eq!(http_status(&server, "/volumes", Some(host), &[]), 403, "Host: {host}");
         assert_eq!(http_status(&server, "/", Some(host), &[]), 403, "Host: {host}");
     }
+    // Every response is only what its type says it is, a refusal or a 404 too.
+    let refused = http_response(&server, "/", Some("attacker.example"), &[]);
+    let missing = http_response(&server, "/no-such-file", None, &[]);
+    for response in [&page, &volumes, &refused, &missing] {
+        let response = response.to_ascii_lowercase();
+        assert!(response.contains("x-content-type-options: nosniff\r\n"), "{response}");
+        assert!(response.contains("x-frame-options: deny\r\n"), "{response}");
+    }
 }
 
 /// Another program, or another user of the machine, can connect to the port, but has no session:
-/// every path refuses it. The address the server printed gives a browser the cookie.
+/// every path refuses it. The address the server printed gives a browser the cookie, and a page that
+/// goes on to the app's page without the token in its address; neither is kept in a cache.
 #[test]
 fn server_refuses_requests_without_the_session() {
     let server = TestServer::start_picker();
     let token = server.token();
     let wrong = format!("rsdirstat-{}={}", server.port(), "0".repeat(token.len()));
     for cookie in ["", wrong.as_str()] {
-        for path in ["/volumes", "/start", "/ws", "/", "/main.css", "/no-such-file"] {
+        for path in ["/volumes", "POST /start", "/ws", "/", "/main.css", "/no-such-file"] {
             assert_eq!(
                 http_status(&server, path, None, &[("Cookie", cookie)]),
                 403,
@@ -774,28 +926,58 @@ fn server_refuses_requests_without_the_session() {
     }
     assert_eq!(http_status(&server, "/?token=nope", None, &[("Cookie", "")]), 403);
 
-    let page = http_response(&server, &format!("/?token={token}"), None, &[("Cookie", "")]);
-    assert!(page.starts_with("HTTP/1.1 200"), "{page}");
-    let set_cookie = page
+    let start = http_response(&server, &format!("/?token={token}"), None, &[("Cookie", "")]);
+    assert!(start.starts_with("HTTP/1.1 200"), "{start}");
+    let set_cookie = start
         .lines()
         .find(|line| line.to_ascii_lowercase().starts_with("set-cookie:"))
-        .unwrap_or_else(|| panic!("no cookie: {page}"));
+        .unwrap_or_else(|| panic!("no cookie: {start}"));
     assert!(set_cookie.contains(&server.cookie()), "{set_cookie}");
     assert!(
         set_cookie.contains("HttpOnly") && set_cookie.contains("SameSite=Strict"),
         "{set_cookie}"
     );
-    for path in ["/volumes", "/main.css"] {
+    let start = start.to_ascii_lowercase();
+    assert!(start.contains("cache-control: no-store\r\n"), "{start}");
+    assert!(start.contains("referrer-policy: no-referrer\r\n"), "{start}");
+    assert!(
+        start.contains("<meta http-equiv=refresh content=\"0;url=/\">"),
+        "{start}"
+    );
+    assert!(!start.contains("wasm"), "not the app's page: {start}");
+    // The token buys the cookie and nothing else, whatever path it comes with.
+    let volumes = http_response(&server, &format!("/volumes?token={token}"), None, &[("Cookie", "")]);
+    assert!(volumes.contains("http-equiv=refresh"), "{volumes}");
+    let start = format!("POST /start?token={token}");
+    assert_eq!(http_status(&server, &start, None, &[("Cookie", "")]), 403);
+
+    for path in ["/volumes", "/main.css", "/"] {
         assert_eq!(http_status(&server, path, None, &[]), 200, "{path} with the cookie");
+    }
+    let page = http_response(&server, "/", None, &[]).to_ascii_lowercase();
+    assert!(page.contains("cache-control: no-store\r\n"), "{page}");
+}
+
+/// Only the page's own files are served from the bundle: not what trunk leaves in it besides, its
+/// lock file, nor anything else whose name starts with a dot.
+#[test]
+fn server_serves_only_the_pages_files() {
+    let server = TestServer::start_picker();
+    assert_eq!(http_status(&server, "/main.css", None, &[]), 200);
+    for path in ["/.trunk-lock", "/.hidden", "/no-such-file"] {
+        assert_eq!(http_status(&server, path, None, &[]), 404, "{path}");
     }
 }
 
 /// The API endpoints are only for the app's own page. A page on another site can make a browser
-/// send them a request (an `<img src=…/start>` carries no `Origin`), but the browser labels it
-/// cross-site.
+/// send them a request (an `<img src=…/volumes>` carries no `Origin`), but the browser labels it
+/// cross-site. A page on another port of this machine is another server's, though its requests carry
+/// the session's cookie (browsers send a host's cookies to all its ports). And `/start`, which
+/// changes what the server does, takes no GET, which is what a link or an image asks for.
 #[test]
 fn server_refuses_cross_site_api_requests() {
     let server = TestServer::start_picker();
+    let own_origin = format!("http://127.0.0.1:{}", server.port());
     for site in ["same-origin", "none"] {
         assert_eq!(
             http_status(&server, "/volumes", None, &[("Sec-Fetch-Site", site)]),
@@ -803,7 +985,21 @@ fn server_refuses_cross_site_api_requests() {
             "{site}"
         );
     }
-    for path in ["/start", "/volumes"] {
+    let own_page = [("Sec-Fetch-Site", "same-origin"), ("Origin", own_origin.as_str())];
+    for path in ["/volumes", "POST /start"] {
+        assert_eq!(http_status(&server, path, None, &own_page), 200, "{path}");
+    }
+    assert_eq!(http_status(&server, "/start", None, &own_page), 405, "GET /start");
+
+    let other_port = server.port().wrapping_add(1).max(1);
+    let other_origins = [
+        "http://attacker.example".to_string(),
+        format!("http://127.0.0.1:{other_port}"),
+        format!("http://localhost:{other_port}"),
+    ];
+    // A plain GET of `/ws` is refused for not asking to upgrade (400) if it gets that far; these
+    // are refused before.
+    for path in ["POST /start", "/volumes", "/ws"] {
         for site in ["cross-site", "same-site"] {
             assert_eq!(
                 http_status(&server, path, None, &[("Sec-Fetch-Site", site)]),
@@ -811,13 +1007,23 @@ fn server_refuses_cross_site_api_requests() {
                 "{path} {site}"
             );
         }
-        let origin = [("Origin", "http://attacker.example")];
-        assert_eq!(
-            http_status(&server, path, None, &origin),
-            403,
-            "{path} from another origin"
-        );
+        for origin in &other_origins {
+            assert_eq!(
+                http_status(&server, path, None, &[("Origin", origin)]),
+                403,
+                "{path} from {origin}"
+            );
+        }
     }
+
+    // A real WebSocket handshake, with the cookie, from the page of another site or of another
+    // server: browsers always name its origin in one.
+    for origin in &other_origins {
+        let (_, status) = upgrade(&server, &[("Origin", origin)]);
+        assert!(status.starts_with("HTTP/1.1 403"), "{origin}: {status}");
+    }
+    let (_, status) = upgrade(&server, &[("Origin", &own_origin)]);
+    assert!(status.starts_with("HTTP/1.1 101"), "{own_origin}: {status}");
 }
 
 /// Each tab has its own view: zooming into a folder or filtering in one tab leaves another tab
@@ -835,6 +1041,9 @@ async fn e2e_tabs_have_independent_views() {
             page.goto(&server.url, None).await.unwrap();
             wait_for_scan_done(page).await;
         }
+        // All read before the first tab does anything: a layout the second tab got for the first
+        // tab's view would otherwise already be counted, and the check after would pass.
+        let second_seq = layout_seq(&second).await;
         let second_crumbs = text(&second, "#crumbs").await;
         let second_canvas = second.locator("#treemap").screenshot(None).await.unwrap();
 
@@ -848,16 +1057,63 @@ async fn e2e_tabs_have_independent_views() {
 
         assert_no_layout_after(
             &second,
-            layout_seq(&second).await,
+            second_seq,
             "the second tab got a layout for the first tab's view",
         )
         .await;
-        assert_eq!(text(&second, "#crumbs").await, second_crumbs);
+        assert_eq!(
+            text(&second, "#crumbs").await,
+            second_crumbs,
+            "the second tab's breadcrumb moved"
+        );
         assert_eq!(
             second.locator("#treemap").screenshot(None).await.unwrap(),
-            second_canvas
+            second_canvas,
+            "the second tab's treemap changed"
         );
+        for page in [&first, &second] {
+            common::assert_no_csp_violations(page).await;
+        }
     })
     .await;
     let _ = browser.close().await;
+}
+
+/// The page opens the way rsdirstat opens it: from a file that redirects the browser to the address
+/// (see `open_browser`), a navigation from another site. The address's token gets the session's
+/// cookie, and the browser ends up on the page, without the token in its address.
+#[tokio::test]
+async fn e2e_opens_from_the_redirecting_file() {
+    let dir = create_test_dir();
+    for browser_name in ["chromium", "firefox", "webkit"] {
+        // A server for each: one exits a few seconds after the last browser's tab closes, and the
+        // next browser can take longer than that to start.
+        let server = TestServer::start(dir.path());
+        let mut file = tempfile::Builder::new().suffix(".html").tempfile().unwrap();
+        write!(
+            file,
+            "<!doctype html><meta charset=utf-8><meta http-equiv=refresh content=\"0;url={url}\">\
+             <title>rsdirstat</title><a href=\"{url}\">Open rsdirstat</a>",
+            url = server.url
+        )
+        .unwrap();
+        // `file:///C:/…` on Windows.
+        let path = file.path().to_string_lossy().replace('\\', "/");
+        let opener = format!("file://{}{path}", if path.starts_with('/') { "" } else { "/" });
+
+        let (_pw, browser) = common::launch(browser_name).await;
+        let page = common::new_page(&browser, 1280, 720).await;
+        let label = common::trace_label(browser_name, "opens_from_the_redirecting_file");
+        common::with_trace_unit(&page, &label, async {
+            page.goto(&opener, None).await.unwrap();
+            wait_for_scan_done(&page).await;
+            assert_eq!(page.url(), format!("http://{}/", server.authority()), "{browser_name}");
+            common::assert_no_csp_violations(&page).await;
+            // Nor in the tab's history: each refresh replaced the page it left.
+            page.go_back(None).await.unwrap();
+            assert!(!page.url().contains("token="), "{browser_name}: {}", page.url());
+        })
+        .await;
+        let _ = browser.close().await;
+    }
 }

@@ -17,6 +17,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   PowerShell.
 - Pressing Enter in a filter field, or leaving it, applies the filter at once instead of after
   the 300 ms pause in typing; so does picking the size filter's unit.
+- The server prints and opens `http://127.0.0.1:…` rather than `http://localhost:…` (see
+  Security).
+- `rsdirstat-cli` exits with status 1 when its results are incomplete, as `du` does.
+- On Linux, network shares (NFS, SMB, sshfs) and a VM's or WSL's host folders (9p, virtiofs,
+  drvfs) are offered in the volume picker.
+- The page can be used from the keyboard: the breadcrumb's folders are buttons, Escape or
+  Backspace goes up a level, and every control has a name a screen reader reads. The status line
+  is announced, and the treemap is labelled with the folder it shows.
+- The page skips the zoom animation when the system asks for reduced motion, draws its native
+  controls dark, gives secondary text more contrast, and keeps the volume bars in forced-colours
+  mode.
+- A scan keeps 8 bytes less per file in memory.
+- Release binaries come with GitHub build attestations, and with their dependency list embedded
+  for `cargo audit bin` (cargo-auditable).
+- The library crates' API changed: `rsdirstat-core`'s `DirTree` and `DirNode` keep their fields
+  private behind getters, `run_scan` returns an `io::Result`, and a file's hue is worked out when
+  it is drawn instead of stored.
 
 ### Fixed
 
@@ -25,11 +42,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   scan takes about as long as before.
 - While a scan runs, the server sends a tab no more layouts than the page has time to draw, by
   how long the page reports the last ones took it.
+- A scanner that panics in one folder ends the scan as incomplete, with the error, instead of
+  the scan being reported as stalled in that folder after 30 seconds.
+- On macOS, a network share that has stopped answering inside the scanned folder no longer
+  stalls the scan when it doesn't cross filesystems: the scan tells it's another filesystem
+  without asking it.
+- On macOS, entries a listing couldn't read are reported, and the scan marked incomplete,
+  instead of being left out without a word.
+- On Windows, a folder whose name contains `:`, which Linux can create on NTFS, is scanned
+  instead of silently left out with everything in it, and a folder swapped for a junction
+  between being listed and being read isn't followed. Subfolders are opened by their file ids
+  when a scan thread reaches them, so a folder with a hundred thousand subfolders no longer
+  holds a handle open for each.
+- On Windows, reading a drive's file index checks each record more strictly, no longer marks a
+  scan incomplete for torn records that aren't in use, and says which read failed when one does.
+- An error in the page's own code is written to the browser's console instead of leaving the
+  page frozen without a word, and a Start that fails (with `--wait`) says so and can be retried.
 
 ### Security
 
 - The page is served with a Content-Security-Policy that lets it run only its own scripts and
-  use only its own stylesheet: should markup ever get into it, that can't run anything.
+  use only its own stylesheet: should markup ever get into it, that can't run anything. It now
+  also loads nothing from anywhere but the server (`default-src 'self'`), and every response
+  says not to guess its content type (`X-Content-Type-Options: nosniff`).
+- The address with the session's token is `http://127.0.0.1:…`, which the server listens on.
+  `localhost` also names `::1` to browsers, which try it first, so another user on the machine
+  could listen there on the same port and receive the token.
+- An API request that names an origin must name this server's own, port included: a page
+  served from another port on this machine is refused.
+- The token is traded for the session's cookie on a page of its own, so it stays in neither the
+  address bar nor the tab's history, and no page is cached.
+- A WebSocket message longer than the largest one the page sends (1 MiB) is refused before it is
+  read in full, where up to 64 MiB were taken in first.
+- A waiting scan (`--wait`) starts only on a POST, which a link or a prefetch can't send.
+- Nothing in the embedded page whose name starts with a dot is served.
 - The test suite's dependencies are updated past GHSA-m665-v7pm-7grj (`zip`), RUSTSEC-2026-0592
   (`url`) and RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659 (`serde_json`).
   rsdirstat itself never included any of them.

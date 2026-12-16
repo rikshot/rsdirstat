@@ -5,8 +5,13 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
 description = "Linux filesystem scanner for rsdirstat (getdents64 + statx)"
 categories = ["filesystem", "os::linux-apis"]
+
+[lints]
+workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rsdirstat-core.workspace = true

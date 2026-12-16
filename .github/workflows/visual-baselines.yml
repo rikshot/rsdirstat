@@ -16,6 +16,8 @@ env:
 jobs:
   record:
     strategy:
+      # Record every OS's baselines even if one fails, so a rerun needs only the failed leg.
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
@@ -25,6 +27,8 @@ jobs:
           - os: windows-latest
             dir: windows
     runs-on: ${{ matrix.os }}
+    # The same as CI's test job, which builds and runs these tests too (GitHub's default is 6 hours).
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
@@ -32,7 +36,7 @@ jobs:
           target: wasm32-unknown-unknown
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
-          tool: nextest,trunk
+          tool: nextest,trunk@0.22.2
       - uses: ./.github/actions/setup-playwright
       - run: trunk build
       # Same profile and environment as the CI test job (`CI` is set on every runner, so the

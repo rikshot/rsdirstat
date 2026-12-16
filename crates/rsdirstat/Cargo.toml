@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 description.workspace = true
 keywords.workspace = true
 categories.workspace = true
@@ -18,6 +19,9 @@ include = ["src/**/*", "dist/**/*", "LICENSE"]
 
 # Two binaries, auto-discovered: `src/main.rs` -> `rsdirstat` (the GUI server, default),
 # `src/bin/rsdirstat-cli.rs` -> `rsdirstat-cli` (the top-N reporter).
+
+[lints]
+workspace = true
 
 [dependencies]
 rsdirstat-core.workspace = true

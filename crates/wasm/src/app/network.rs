@@ -1,6 +1,6 @@
-use super::dom::{is_hidden, listen, set_hidden};
+use super::dom::{is_hidden, log_error, set_hidden, with_app};
 use super::*;
-use crate::logic::scan_summary;
+use crate::logic::{reconnect_delay, scan_summary};
 
 impl TreemapApp {
     pub(super) fn send_message(&self, message: ClientMessage) -> Result<(), JsValue> {
@@ -32,7 +32,9 @@ impl TreemapApp {
             100,
         )?;
         self.session.scan_timer_id = Some(id);
-        Ok(())
+        // The status is a live region, which a screen reader reads out as it changes: busy, it
+        // waits for the scan's summary rather than reading out the time ten times a second.
+        self.chrome.status_element.set_attribute("aria-busy", "true")
     }
 
     pub(super) fn show_scan_time(&mut self) -> Result<(), JsValue> {
@@ -43,10 +45,11 @@ impl TreemapApp {
         Ok(())
     }
 
-    pub(super) fn stop_scan_timer(&mut self) {
+    pub(super) fn stop_scan_timer(&mut self) -> Result<(), JsValue> {
         if let Some(id) = self.session.scan_timer_id.take() {
             self.window.clear_interval_with_handle(id);
         }
+        self.chrome.status_element.remove_attribute("aria-busy")
     }
 
     pub(super) fn connect(&mut self) -> Result<(), JsValue> {
@@ -84,30 +87,45 @@ impl TreemapApp {
         self.send_viewport()
     }
 
-    /// Show the Start button, for a server waiting for it (`--wait`).
+    /// Show the Start button, for a server waiting for it (`--wait`). Each connection to such a
+    /// server shows it again, as it was.
     fn show_start_button(&mut self) -> Result<(), JsValue> {
-        // The button lives in the status bar, inside the treemap view — which otherwise stays
-        // hidden until the first layout, and none comes before the scan is started.
+        // The button sits by the status, inside the treemap view — which otherwise stays hidden
+        // until the first layout, and none comes before the scan is started.
         set_hidden(&self.chrome.treemap_view, false)?;
         self.chrome.status_element.set_text_content(Some(""));
-        let button = self.document.create_element("button")?;
+        self.enable_start_button();
+        set_hidden(&self.chrome.start_button, false)
+    }
+
+    fn enable_start_button(&self) {
+        let button = &self.chrome.start_button;
+        button.set_disabled(false);
         button.set_text_content(Some("Start Scan"));
-        button.set_class_name("action-button");
-        listen(&button, "click", |app, _: Event| app.handle_manual_start())?;
-        self.chrome.status_element.append_child(&button)?;
-        Ok(())
     }
 
     pub(super) fn handle_manual_start(&mut self) -> Result<(), JsValue> {
-        if let Some(button) = self.chrome.status_element.query_selector("button")? {
-            let button = button
-                .dyn_into::<HtmlButtonElement>()
-                .map_err(|_| JsValue::from_str("status button is not HtmlButtonElement"))?;
-            button.set_disabled(true);
-            button.set_text_content(Some("Starting…"));
-        }
-        let _ = self.window.fetch_with_str("/start");
+        let button = &self.chrome.start_button;
+        button.set_disabled(true);
+        button.set_text_content(Some("Starting…"));
+        spawn_local(async {
+            let result = request_start().await;
+            with_app(|app| log_error(app.borrow_mut().apply_start_result(result)));
+        });
         Ok(())
+    }
+
+    /// After asking the server to start: on a failure, the button back to try again, and the
+    /// failure passed on, for the console. On success, nothing: the server's `ScanStart` follows,
+    /// and hides the button.
+    fn apply_start_result(&mut self, result: Result<(), JsValue>) -> Result<(), JsValue> {
+        if result.is_err() {
+            self.enable_start_button();
+            self.chrome
+                .status_element
+                .set_text_content(Some("Couldn't start the scan."));
+        }
+        result
     }
 
     pub(super) fn handle_ws_message(&mut self, event: MessageEvent) -> Result<(), JsValue> {
@@ -125,6 +143,7 @@ impl TreemapApp {
             }
             Some(ServerMessage::ScanStart) => {
                 self.hide_picker()?;
+                set_hidden(&self.chrome.start_button, true)?;
                 self.view.rects.clear();
                 self.view.rect_index_by_id.clear();
                 self.view.breadcrumb.clear();
@@ -133,7 +152,7 @@ impl TreemapApp {
                 self.view.pending_old_rects = None;
                 self.clear_hover()?;
                 self.redraw(true)?;
-                self.stop_scan_timer();
+                self.stop_scan_timer()?;
                 self.start_scan_timer()?;
                 self.build_breadcrumb()?;
                 // Both until the scan is done: the server takes neither a rescan nor a new path
@@ -161,23 +180,17 @@ impl TreemapApp {
     pub(super) fn handle_ws_close(&mut self) -> Result<(), JsValue> {
         // Stop the scan timer first: otherwise its 100ms interval keeps overwriting the status with
         // "Scanning... Ns" right after we set the disconnected message, and the two fight forever.
-        self.stop_scan_timer();
+        self.stop_scan_timer()?;
         self.session.ws = None;
 
-        // Give up after a bounded number of attempts so a permanently-gone server (it self-exits a
-        // few seconds after the last client leaves) doesn't leave the tab reconnecting forever.
-        const MAX_ATTEMPTS: u32 = 10;
-        if self.session.reconnect_attempts >= MAX_ATTEMPTS {
+        let attempt = self.session.reconnect_attempts + 1;
+        let Some(delay_ms) = reconnect_delay(attempt) else {
             self.chrome
                 .status_element
                 .set_text_content(Some("Disconnected — server unavailable. Reload to retry."));
             return Ok(());
-        }
-        self.session.reconnect_attempts += 1;
-
-        // Exponential backoff capped at 30s (1, 2, 4, 8, 16, 30, 30, ...), so a server that is gone
-        // isn't asked again and again.
-        let delay_ms = (1000u32 << (self.session.reconnect_attempts - 1).min(5)).min(30_000);
+        };
+        self.session.reconnect_attempts = attempt;
         self.chrome
             .status_element
             .set_text_content(Some(&format!("Disconnected. Reconnecting in {}s...", delay_ms / 1000)));
@@ -194,6 +207,7 @@ impl TreemapApp {
             self.view.zoom_anim = Some(ZoomAnim {
                 plan: InterpolationPlan::new(&from, &rects),
                 start_time: self.now(),
+                frame: Vec::new(),
             });
         }
         self.view.rect_index_by_id = crate::logic::build_rect_index(&rects);
@@ -213,7 +227,7 @@ impl TreemapApp {
             // The server's clock, so a tab that joined mid-scan counts from the scan's start.
             self.session.scan_start_time = self.now() - f64::from(payload.scan_ms);
         } else {
-            self.stop_scan_timer();
+            self.stop_scan_timer()?;
             let seconds = f64::from(payload.scan_ms) / 1000.0;
             self.chrome.status_element.set_text_content(Some(&scan_summary(
                 payload.dir_count,
@@ -232,12 +246,34 @@ impl TreemapApp {
     }
 }
 
-pub(super) async fn fetch_volumes() -> Result<Vec<VolumeInfo>, JsValue> {
+/// The response to a request for `url`, if it succeeded. An error status is as much a failure as no
+/// answer at all: its body is an error message, not what was asked for.
+async fn fetch_ok(url: &str, init: &RequestInit) -> Result<Response, JsValue> {
     let window = web_sys::window().ok_or_else(|| JsValue::from_str("missing window"))?;
-    let response = JsFuture::from(window.fetch_with_str("/volumes")).await?;
-    let response = response
+    let response = JsFuture::from(window.fetch_with_str_and_init(url, init))
+        .await?
         .dyn_into::<Response>()
         .map_err(|_| JsValue::from_str("fetch did not return Response"))?;
+    if !response.ok() {
+        return Err(JsValue::from_str(&format!(
+            "{url}: {} {}",
+            response.status(),
+            response.status_text()
+        )));
+    }
+    Ok(response)
+}
+
+pub(super) async fn fetch_volumes() -> Result<Vec<VolumeInfo>, JsValue> {
+    let response = fetch_ok("/volumes", &RequestInit::new()).await?;
     let body = JsFuture::from(response.array_buffer()?).await?;
     VolumeInfo::decode_list(&Uint8Array::new(&body).to_vec()).ok_or_else(|| JsValue::from_str("unreadable /volumes"))
+}
+
+/// Ask a server started with `--wait` to start its scan. A POST, as it makes the server act: a GET
+/// can be sent in passing, by a prefetch or a link.
+async fn request_start() -> Result<(), JsValue> {
+    let init = RequestInit::new();
+    init.set_method("POST");
+    fetch_ok("/start", &init).await.map(drop)
 }

@@ -65,8 +65,9 @@ pub fn list_volumes() -> Vec<VolumeInfo> {
 /// The mounted filesystems, as the kernel last knew them (`MNT_NOWAIT`): asking each one would wait
 /// on a network share whose server is gone, for minutes or for good, and hold up the picker. Their
 /// block counts are 64-bit, unlike `statvfs`'s on macOS.
-fn mount_table() -> Vec<libc::statfs> {
+pub(crate) fn mount_table() -> Vec<libc::statfs> {
     loop {
+        // SAFETY: with a null buffer, getfsstat writes nothing: it only counts the mounts.
         let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
         let Ok(count) = usize::try_from(count) else {
             return Vec::new();
@@ -76,6 +77,8 @@ fn mount_table() -> Vec<libc::statfs> {
         let Ok(bytes) = libc::c_int::try_from(table.len() * size_of::<libc::statfs>()) else {
             return Vec::new();
         };
+        // SAFETY: `table` holds `bytes` bytes of `statfs` records, and getfsstat writes whole
+        // records, no more than fit in the size it's given.
         let filled = unsafe { libc::getfsstat(table.as_mut_ptr(), bytes, libc::MNT_NOWAIT) };
         let Ok(filled) = usize::try_from(filled) else {
             return Vec::new();
@@ -90,11 +93,13 @@ fn mount_table() -> Vec<libc::statfs> {
 
 fn statfs(path: &CStr) -> Option<libc::statfs> {
     let mut buf = libc::statfs::default();
+    // SAFETY: `path` is NUL-terminated and outlives the call, and `buf` is a `struct statfs` of ours
+    // for the call to fill.
     (unsafe { libc::statfs(path.as_ptr(), &mut buf) } == 0).then_some(buf)
 }
 
 /// The bytes of one of statfs's NUL-terminated name fields.
-fn c_chars(chars: &[libc::c_char]) -> Vec<u8> {
+pub(crate) fn c_chars(chars: &[libc::c_char]) -> Vec<u8> {
     chars.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect()
 }
 

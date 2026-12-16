@@ -1,6 +1,6 @@
 use super::dom::window_inner_size;
 use super::*;
-use crate::logic::{build_hover_state, find_navigable_target_index, find_rect_index};
+use crate::logic::{build_hover_state, find_navigable_target_index, find_rect_index, tooltip_position};
 use rsdirstat_protocol::RectKind;
 
 impl TreemapApp {
@@ -36,11 +36,19 @@ impl TreemapApp {
         self.clear_hover()?;
         // Only arm the zoom animation once the scan is done. Mid-scan the server streams progress
         // layouts on the same channel, and any of them would otherwise consume this one-shot
-        // snapshot and animate against the wrong (non-navigation) target.
-        if self.view.scan_done {
+        // snapshot and animate against the wrong (non-navigation) target. Nor for a reader who
+        // has asked for less motion: for them the new view replaces the old at once.
+        if self.view.scan_done && !self.prefers_reduced_motion()? {
             self.view.pending_old_rects = Some(self.view.rects.clone());
         }
         self.send_message(message)
+    }
+
+    /// Whether the system is set to reduce motion, as some readers need it to. Asked at each
+    /// navigation, so a change of the setting applies to the next zoom.
+    fn prefers_reduced_motion(&self) -> Result<bool, JsValue> {
+        let query = self.window.match_media("(prefers-reduced-motion: reduce)")?;
+        Ok(query.is_some_and(|list| list.matches()))
     }
 
     pub(super) fn recompute_hover(&mut self) -> Result<(), JsValue> {
@@ -82,16 +90,11 @@ impl TreemapApp {
 
         // Even with nothing hovered, so a tooltip a new layout shows under a resting pointer is
         // already by it.
-        let (tooltip_width, tooltip_height) = self.view.tooltip_size;
-        let mut tip_x = event.client_x() as f64 + 14.0;
-        let mut tip_y = event.client_y() as f64 + 14.0;
-        let (inner_width, inner_height) = window_inner_size(&self.window)?;
-        if tip_x + tooltip_width > inner_width - 8.0 {
-            tip_x = event.client_x() as f64 - tooltip_width - 8.0;
-        }
-        if tip_y + tooltip_height > inner_height - 8.0 {
-            tip_y = event.client_y() as f64 - tooltip_height - 8.0;
-        }
+        let (tip_x, tip_y) = tooltip_position(
+            (event.client_x() as f64, event.client_y() as f64),
+            self.view.tooltip_size,
+            window_inner_size(&self.window)?,
+        );
         let style = self.chrome.tooltip_element.style();
         style.set_property("left", &format!("{tip_x}px"))?;
         style.set_property("top", &format!("{tip_y}px"))

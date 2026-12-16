@@ -22,8 +22,14 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  # fmt is the only gate, being quick and the commonest slip. Every other job needs only it, so all
+  # of them run in parallel: when they needed lint, every leg waited on all three OSes' lint, and
+  # one macOS lint queued for 20 minutes held up all nine. No matrix fails fast either: a failure
+  # on one OS says nothing about the others, and cancelling them would hide their own results.
+  # Each job's timeout is well above its usual run and far below GitHub's default of 6 hours.
   fmt:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
@@ -36,26 +42,40 @@ jobs:
   lint:
     needs: fmt
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           components: clippy
+          target: ${{ matrix.os == 'ubuntu-latest' && 'wasm32-unknown-unknown' || '' }}
       - run: cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings
+      # The wasm crate compiles its `app` module, nearly all of the frontend, only for wasm32, so
+      # the host lint above never sees it. That target is the same on every OS: one leg lints it.
+      - if: matrix.os == 'ubuntu-latest'
+        run: cargo clippy --locked -p rsdirstat-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
+      # The API docs, with rustdoc's warnings denied, so a broken or private intra-doc link fails
+      # CI. On every OS, as each documents its own scanner crate.
+      - run: cargo doc --locked --workspace --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
 
   # Every test, unit and browser, in one instrumented run per OS, so both halves share one build.
   # The browser tests drive the server binary as a subprocess and stop it cleanly (SIGTERM, or
   # Ctrl+Break on Windows), so its coverage is written on every OS too. Each OS runner covers its own
   # native scanner, unit tests included; Codecov merges the three uploads (keyed by flag).
   test:
-    needs: lint
+    needs: fmt
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
@@ -64,7 +84,8 @@ jobs:
           components: llvm-tools
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
-          tool: nextest,trunk,cargo-llvm-cov
+          # trunk is pinned to the version releases build with (.github/build-setup.yml).
+          tool: nextest,trunk@0.22.2,cargo-llvm-cov
       - uses: ./.github/actions/setup-playwright
       # Build the frontend up front, outside the instrumented test run. The test harness only
       # rebuilds a bundle that is missing or older than its sources, so here it never has to.
@@ -108,11 +129,13 @@ jobs:
   # `build-warnings: ""` drops the action's default `CARGO_BUILD_WARNINGS=deny` so a warning
   # under an older rustc can't fail the check (cargo 1.89 predates `build.warnings` anyway).
   msrv:
-    needs: lint
+    needs: fmt
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
@@ -122,11 +145,13 @@ jobs:
       - run: cargo check --locked
 
   build:
-    needs: lint
+    needs: fmt
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
@@ -134,6 +159,6 @@ jobs:
           target: wasm32-unknown-unknown
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
-          tool: trunk
+          tool: trunk@0.22.2
       - run: trunk build --release
       - run: cargo build --locked --release

@@ -1,12 +1,19 @@
-//! The platform-independent half of a scan: the worker threads, the work queue, each directory's
+//! What the scans of every platform share: the worker threads, the work queue, each directory's
 //! bookkeeping, and which failures to read one are expected. A platform crate supplies only how to
 //! open the root and how to read one directory ([`run_scan`]'s `read_dir`), reporting each entry,
 //! and each failure, to a [`DirSink`].
+//!
+//! The two Unix scanners, Linux's and macOS's, also share how they open directories, which is here
+//! too, built only on Unix: `open_root`, which first raises the process's descriptor limit, and
+//! `UnixDir` with `DirJob::open`, which opens each directory only once a worker takes it.
 
+use std::any::Any;
 use std::borrow::Cow;
-use std::fmt::Display;
+use std::fmt::{self, Display};
+use std::hash::BuildHasherDefault;
 use std::io::{self, ErrorKind};
 use std::num::NonZeroUsize;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
@@ -15,6 +22,13 @@ use std::thread;
 use std::time::Duration;
 
 use dashmap::DashSet;
+
+use crate::tree::NodeIdHasher;
+
+/// A set of node ids shared by the workers. Hashed as a `NodeMap`'s keys are, by passing the id
+/// through: [`node_id`] has already mixed its bits, and SipHash on every directory and hardlink
+/// found would be work for nothing.
+type NodeSet = DashSet<u64, BuildHasherDefault<NodeIdHasher>>;
 
 /// What a scan reports, in order: `ScanStart`, then the entries, then `ScanDone`. In-process only;
 /// nothing here goes over the wire.
@@ -98,43 +112,48 @@ fn raise_fd_limit() {
     // The scanner keeps a descriptor open for every directory with subdirectories still queued (see
     // `UnixDir`), which can outgrow the default soft limit (256 on macOS) on a deep or wide tree.
     // Raise it to the hard limit.
-    unsafe {
-        let mut rlim = libc::rlimit::default();
-        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) != 0 {
-            eprintln!("getrlimit(RLIMIT_NOFILE) failed: {}", std::io::Error::last_os_error());
-            return;
-        }
-        if rlim.rlim_cur >= rlim.rlim_max && rlim.rlim_max != libc::RLIM_INFINITY {
-            return;
-        }
-        rlim.rlim_cur = rlim.rlim_max;
-        if libc::setrlimit(libc::RLIMIT_NOFILE, &rlim) == 0 {
-            return;
-        }
-        // macOS rejects rlim_cur == RLIM_INFINITY and caps it at the per-process ceiling, so the
-        // raise above silently fails there and leaves the 256 default in place. Retry with the
-        // kernel's actual limit (kern.maxfilesperproc) instead of giving up.
-        #[cfg(target_os = "macos")]
-        {
-            let mut open_max: libc::c_int = 0;
-            let mut size = std::mem::size_of::<libc::c_int>();
-            if libc::sysctlbyname(
+    let mut rlim = libc::rlimit::default();
+    // SAFETY: `rlim` is a live, writable `rlimit`, the one thing getrlimit writes through.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) } != 0 {
+        eprintln!("getrlimit(RLIMIT_NOFILE) failed: {}", io::Error::last_os_error());
+        return;
+    }
+    if rlim.rlim_cur >= rlim.rlim_max && rlim.rlim_max != libc::RLIM_INFINITY {
+        return;
+    }
+    rlim.rlim_cur = rlim.rlim_max;
+    // SAFETY: `rlim` is an initialized `rlimit`, which setrlimit only reads.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &rlim) } == 0 {
+        return;
+    }
+    // macOS rejects rlim_cur == RLIM_INFINITY and caps it at the per-process ceiling, so the
+    // raise above silently fails there and leaves the 256 default in place. Retry with the
+    // kernel's actual limit (kern.maxfilesperproc) instead of giving up.
+    #[cfg(target_os = "macos")]
+    {
+        let mut open_max: libc::c_int = 0;
+        let mut size = std::mem::size_of::<libc::c_int>();
+        // SAFETY: the name is a NUL-terminated literal; `oldp` points to a `c_int` and `oldlenp` to
+        // its size, so the kernel writes no more than that one integer (and its length back); no
+        // new value is set (`newp` null, `newlen` 0).
+        let read = unsafe {
+            libc::sysctlbyname(
                 c"kern.maxfilesperproc".as_ptr(),
-                &mut open_max as *mut _ as *mut libc::c_void,
+                (&raw mut open_max).cast::<libc::c_void>(),
                 &mut size,
                 std::ptr::null_mut(),
                 0,
-            ) == 0
-                && open_max > 0
-            {
-                rlim.rlim_cur = open_max as libc::rlim_t;
-                if libc::setrlimit(libc::RLIMIT_NOFILE, &rlim) == 0 {
-                    return;
-                }
+            )
+        };
+        if read == 0 && open_max > 0 {
+            rlim.rlim_cur = open_max as libc::rlim_t;
+            // SAFETY: as above, `rlim` is an initialized `rlimit`, only read.
+            if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &rlim) } == 0 {
+                return;
             }
         }
-        eprintln!("setrlimit(RLIMIT_NOFILE) failed: {}", std::io::Error::last_os_error());
     }
+    eprintln!("setrlimit(RLIMIT_NOFILE) failed: {}", io::Error::last_os_error());
 }
 
 /// Open the root of a Unix scan, first raising the process's descriptor limit for the scan (see
@@ -155,6 +174,7 @@ pub fn open_root(path: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
 /// hold a descriptor for every queued directory, which a wide tree can push past the process's
 /// limit; every directory that then failed to open would be left out without a word.
 #[cfg(unix)]
+#[derive(Debug)]
 pub enum UnixDir {
     /// The scan root, opened up front so that a root that can't be opened fails the scan.
     Root(Arc<std::os::fd::OwnedFd>),
@@ -172,6 +192,8 @@ impl DirJob<UnixDir> {
             UnixDir::Root(fd) => return Some(Arc::clone(fd)),
             UnixDir::Child(parent, name) => (parent, name),
         };
+        // SAFETY: `parent` is an open descriptor, kept open by the `Arc` held for the call, and
+        // `name` a NUL-terminated `CString` that outlives it; openat takes no other pointer.
         let fd = unsafe {
             libc::openat(
                 parent.as_raw_fd(),
@@ -180,10 +202,11 @@ impl DirJob<UnixDir> {
             )
         };
         if fd >= 0 {
+            // SAFETY: openat just returned this descriptor, open and owned by nothing else, so the
+            // `OwnedFd` is its only owner and the only one to close it.
             return Some(Arc::new(unsafe { OwnedFd::from_raw_fd(fd) }));
         }
-        sink.entry_failed(&std::io::Error::last_os_error(), "can't open it");
-        sink.left_out = true;
+        sink.open_failed(&std::io::Error::last_os_error(), "can't open it");
         None
     }
 }
@@ -271,6 +294,13 @@ pub enum Mft {
 /// 64 KiB than with 1 MiB on one thread, 6% on 16.
 const READ_BUFFER_SIZE: usize = 64 * 1024;
 
+/// A worker's buffer for directory reads, aligned to 8 bytes, which a `Vec<u8>` doesn't promise.
+/// The records the platforms' listing calls write into it hold 4- and 8-byte integers, and
+/// Windows' `NtQueryDirectoryFile` (under `GetFileInformationByHandleEx`) asks for a buffer aligned
+/// for them; std's own directory reads use 8.
+#[repr(C, align(8))]
+struct ReadBuffer([u8; READ_BUFFER_SIZE]);
+
 /// How long the scan may go without any progress before it is treated as stuck. Every read from the
 /// OS and every few entries count as progress, so only a syscall blocked this long on every busy
 /// worker (a dead network mount, typically) trips it, not a merely slow or huge directory. Long
@@ -287,7 +317,27 @@ const ENTRIES_PER_PROGRESS: u32 = 64;
 /// How often the waiting caller samples progress and the cancel flag.
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
 
+/// When `run_scan` gives up on a scan that makes no progress, and how often it looks. Outside the
+/// tests always the constants above; a test needs a stall to come well within half a minute, and a
+/// poll interval it chooses, long to show that a wakeup and not a poll ended a wait, or short so
+/// the caller's flag is seen at once, rather than racing the scan's own fifth of a second.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Timing {
+    /// No progress for this long is a stall.
+    pub(crate) stall_timeout: Duration,
+    /// How often the waiter samples progress and the caller's cancel flag.
+    pub(crate) poll_interval: Duration,
+}
+
+impl Timing {
+    pub(crate) const DEFAULT: Self = Self {
+        stall_timeout: STALL_TIMEOUT,
+        poll_interval: POLL_INTERVAL,
+    };
+}
+
 /// A scan that has begun: its `ScanStart` sent, and its root and channel ready for the rest.
+#[derive(Debug)]
 pub struct Started {
     root: PathBuf,
     tx: Sender<ScanEvent>,
@@ -314,14 +364,32 @@ impl Started {
 }
 
 /// One directory waiting to be read.
+#[derive(Debug)]
 pub struct DirJob<H> {
     /// The directory, open or ready to open (see `UnixDir`); dropped once it has been read.
     pub handle: H,
     pub name: String,
     id: u64,
     parent_id: u64,
-    /// Full path, for reporting a directory that is stuck or can't be read.
-    path: String,
+    /// The full path of the directory it was found in, shared with its siblings: its own is built
+    /// from it only once a worker takes it (see `write_path`), rather than for every subdirectory
+    /// found. For the root, its own.
+    base: Arc<str>,
+}
+
+impl<H> DirJob<H> {
+    /// Put the directory's full path in `path`, in place of what it held. For reporting a directory
+    /// that is stuck or can't be read; the platforms open directories through their own handles.
+    fn write_path(&self, path: &mut String) {
+        path.clear();
+        if self.parent_id == 0 {
+            path.push_str(&self.base);
+        } else {
+            path.push_str(self.base.trim_end_matches(MAIN_SEPARATOR));
+            path.push(MAIN_SEPARATOR);
+            path.push_str(&self.name);
+        }
+    }
 }
 
 /// How a scan ended, as `ScanDone` reports it.
@@ -344,15 +412,43 @@ pub enum ScanOutcome {
 /// how the scan ended.
 ///
 /// `read_dir` reads one directory: it reports every entry to the [`DirSink`] and calls
-/// [`DirSink::checkpoint`] after each read from the OS, stopping when it returns false. What it
+/// [`DirSink::checkpoint`] after each read from the OS, stopping when it returns false. It reads
+/// into the buffer it is given, the worker's own: 64 KiB, its start aligned to 8 bytes. What it
 /// can't open, look at or list it reports there too, which decides what is left out quietly and
 /// what makes the scan [`ScanOutcome::Incomplete`].
 ///
-/// Returns once the walk finishes, the `cancel` flag is set (within [`POLL_INTERVAL`]), or the scan
-/// stalls. `ScanDone` is sent last, and the channel is dropped on return, so the receiver's closes
-/// then. Workers are detached rather than joined so that one blocked in a syscall can't hold the
-/// scan open; whatever it finds afterwards is dropped.
-pub fn run_scan<H, F>(scan: Started, handle: H, id: u64, cancel: Arc<AtomicBool>, threads: usize, read_dir: F)
+/// Returns once the walk finishes, the `cancel` flag is set (seen within a fifth of a second), or the
+/// scan stalls ([`STALL_TIMEOUT`]). `ScanDone` is sent last, and the channel is dropped on return,
+/// so the receiver's closes then. Workers are detached rather than joined so that one blocked in a
+/// syscall can't hold the scan open; whatever it finds afterwards is dropped.
+///
+/// The scan goes on with fewer threads if the system won't start them all, and fails only if it
+/// won't start one: then the channel closes after `ScanStart` without a `ScanDone`.
+pub fn run_scan<H, F>(
+    scan: Started,
+    handle: H,
+    id: u64,
+    cancel: Arc<AtomicBool>,
+    threads: usize,
+    read_dir: F,
+) -> io::Result<()>
+where
+    H: Send + 'static,
+    F: Fn(&DirJob<H>, &mut [u8], &mut DirSink<'_, H>) + Send + Sync + 'static,
+{
+    run_scan_timed(scan, handle, id, cancel, threads, Timing::DEFAULT, read_dir)
+}
+
+/// [`run_scan`], stalling and polling as `timing` says.
+pub(crate) fn run_scan_timed<H, F>(
+    scan: Started,
+    handle: H,
+    id: u64,
+    cancel: Arc<AtomicBool>,
+    threads: usize,
+    timing: Timing,
+    read_dir: F,
+) -> io::Result<()>
 where
     H: Send + 'static,
     F: Fn(&DirJob<H>, &mut [u8], &mut DirSink<'_, H>) + Send + Sync + 'static,
@@ -363,15 +459,13 @@ where
         name: root_name(&root),
         id,
         parent_id: 0,
-        // For reports of a directory that is stuck or can't be read; the platforms open
-        // directories through their own handles.
-        path: root.display().to_string(),
+        base: root.display().to_string().into(),
     };
     let shared = Arc::new(Shared {
         queue: WorkQueue::new(cancel),
         tx: RwLock::new(Some(tx)),
-        visited_dirs: DashSet::from_iter([root.id]),
-        visited_files: DashSet::new(),
+        visited_dirs: NodeSet::from_iter([root.id]),
+        visited_files: NodeSet::default(),
         failed: AtomicBool::new(false),
     });
     shared.queue.push(vec![root]);
@@ -379,14 +473,18 @@ where
     let threads = threads.max(1);
     let active: Arc<[Mutex<String>]> = (0..threads).map(|_| Mutex::default()).collect();
     let read_dir = Arc::new(read_dir);
-    for worker_index in 0..threads {
+    // Named, so a panic's message, a debugger or a profiler says which thread is a scan's.
+    start_workers(threads, |index| {
         let shared = Arc::clone(&shared);
         let read_dir = Arc::clone(&read_dir);
         let active = Arc::clone(&active);
-        thread::spawn(move || run_worker(&shared, &*read_dir, &active[worker_index]));
-    }
+        thread::Builder::new()
+            .name(format!("scan-{index}"))
+            .spawn(move || run_worker(&shared, &*read_dir, &active[index]))
+            .map(drop)
+    })?;
 
-    let outcome = match shared.queue.wait(STALL_TIMEOUT, || {
+    let outcome = match shared.queue.wait(timing, || {
         eprintln!("Stuck directories:");
         for path in active.iter() {
             let path = path.lock().unwrap();
@@ -408,6 +506,26 @@ where
     // hold on to no more than it needs.
     shared.visited_dirs.clear();
     shared.visited_files.clear();
+    Ok(())
+}
+
+/// Start `threads` workers with `spawn`, given each one's index, or as many as the system lets it:
+/// out of threads or memory, the scan goes on with those it has, and fails only without one.
+/// Returns how many it started.
+fn start_workers(threads: usize, mut spawn: impl FnMut(usize) -> io::Result<()>) -> io::Result<usize> {
+    for index in 0..threads {
+        if let Err(error) = spawn(index) {
+            if index == 0 {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("can't start a thread to scan with: {error}"),
+                ));
+            }
+            eprintln!("Scanning with {index} threads, not {threads}: can't start more: {error}");
+            return Ok(index);
+        }
+    }
+    Ok(threads)
 }
 
 struct Shared<H> {
@@ -416,9 +534,9 @@ struct Shared<H> {
     tx: RwLock<Option<Sender<ScanEvent>>>,
     /// Directories already queued, so one reachable under two names (a bind mount, a firmlink) is
     /// read once.
-    visited_dirs: DashSet<u64>,
+    visited_dirs: NodeSet,
     /// Files with several names (hardlinks), counted under the first name seen.
-    visited_files: DashSet<u64>,
+    visited_files: NodeSet,
     /// Whether a directory couldn't be read in full (see `DirSink::list_failed`).
     failed: AtomicBool,
 }
@@ -427,20 +545,32 @@ fn run_worker<H, F>(shared: &Shared<H>, read_dir: &F, active: &Mutex<String>)
 where
     F: Fn(&DirJob<H>, &mut [u8], &mut DirSink<'_, H>),
 {
-    let mut buffer = vec![0u8; READ_BUFFER_SIZE];
+    let mut buffer = Box::new(ReadBuffer([0; READ_BUFFER_SIZE]));
+    let buffer = &mut buffer.0;
+    // The path of the directory being read, its buffer reused from one to the next.
+    let mut path = String::new();
     while let Some(job) = shared.queue.take() {
-        active.lock().unwrap().clone_from(&job.path);
+        job.write_path(&mut path);
+        active.lock().unwrap().clone_from(&path);
         let mut sink = DirSink {
             shared,
             dir_id: job.id,
-            dir_path: &job.path,
+            dir_path: &path,
+            children_base: None,
             root: job.parent_id == 0,
             files: DirFiles::default(),
             children: Vec::new(),
             entries: 0,
             left_out: false,
         };
-        read_dir(&job, &mut buffer, &mut sink);
+        // A panic in the platform's code (a parser meeting an entry it didn't expect, say) mustn't
+        // take the worker with it: unwinding past `finish_one` would leave the directory pending
+        // for good, and the scan would end as stalled, naming it as stuck, with one thread fewer
+        // in the meantime. What was found before it still counts, its subdirectories included,
+        // which no other route to them would read now that they are marked as visited.
+        if let Err(panic) = panic::catch_unwind(AssertUnwindSafe(|| read_dir(&job, buffer, &mut sink))) {
+            sink.panicked(&*panic);
+        }
         let DirSink {
             files: DirFiles { mtime, files },
             children,
@@ -480,6 +610,9 @@ pub struct DirSink<'a, H> {
     shared: &'a Shared<H>,
     dir_id: u64,
     dir_path: &'a str,
+    /// `dir_path`, shared as its subdirectories' `DirJob::base`: made when the first is found, so
+    /// a directory without any, as most are, allocates nothing for it.
+    children_base: Option<Arc<str>>,
     /// Whether this is the scan's root, which is never left out: a scan without it has nothing to
     /// show.
     root: bool,
@@ -492,33 +625,48 @@ pub struct DirSink<'a, H> {
     left_out: bool,
 }
 
+/// The directory being read, and how far its reading has got; not the scan's shared state.
+impl<H> fmt::Debug for DirSink<'_, H> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DirSink")
+            .field("dir_id", &self.dir_id)
+            .field("dir_path", &self.dir_path)
+            .field("root", &self.root)
+            .field("files", &self.files.files.len())
+            .field("children", &self.children.len())
+            .field("entries", &self.entries)
+            .field("left_out", &self.left_out)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<H> DirSink<'_, H> {
-    /// The full path of the entry `name` in this directory.
-    fn child_path(&self, name: &str) -> String {
-        format!(
-            "{}{MAIN_SEPARATOR}{name}",
-            self.dir_path.trim_end_matches(MAIN_SEPARATOR)
-        )
+    /// The full path of the directory being read, as the scan has it: on Windows verbatim (`\\?\`),
+    /// which [`plain_path`] turns into the one to show. For saying which directory something is
+    /// about; the platforms open directories through their handles, not by path.
+    pub fn path(&self) -> &Path {
+        Path::new(self.dir_path)
     }
 
-    /// The subdirectory `name` to read, through `handle`. One already reached under another name is
-    /// skipped (and `handle` dropped).
+    /// The subdirectory `name` to read, through `handle`; `id` is its [`node_id`]. One already
+    /// reached under another name is skipped (and `handle` dropped).
     pub fn dir(&mut self, id: u64, name: &str, handle: H) {
         self.count_entry();
         if self.shared.visited_dirs.insert(id) {
+            let base = self.children_base.get_or_insert_with(|| self.dir_path.into());
             self.children.push(DirJob {
                 handle,
                 id,
                 parent_id: self.dir_id,
                 name: name.to_owned(),
-                path: self.child_path(name),
+                base: Arc::clone(base),
             });
         }
     }
 
-    /// A file of `size` bytes, modified at `mtime` (Unix seconds). Pass its identity as `hardlink`
-    /// when it has other names (a link count above 1): it is then counted under the first name
-    /// seen, as `du` does.
+    /// A file of `size` bytes, modified at `mtime` (Unix seconds). Pass its identity (a [`node_id`])
+    /// as `hardlink` when it has other names (a link count above 1): it is then counted under the
+    /// first name seen, as `du` does.
     pub fn file(&mut self, name: impl Into<String>, size: u64, mtime: i64, hardlink: Option<u64>) {
         self.count_entry();
         // A second name counts under whichever of its directories a worker happened to reach first.
@@ -539,6 +687,16 @@ impl<H> DirSink<'_, H> {
         }
     }
 
+    /// Report that the directory being read couldn't be opened, with `error`, where its platform
+    /// opens it only once a worker takes it rather than when it was found: it is left out of the
+    /// tree, as [`entry_failed`](Self::entry_failed) leaves out an entry that couldn't be opened
+    /// when it was listed, and reported or not the same way. One deleted since it was listed is
+    /// left out quietly instead of shown as an empty folder.
+    pub fn open_failed(&mut self, error: &io::Error, what: impl Display) {
+        self.entry_failed(error, what);
+        self.left_out = true;
+    }
+
     /// Report that listing the directory, by `what`, failed with `error`: the listing ends there.
     /// One that has gone meanwhile, or a macOS cloud folder not fetched (EDEADLK), holds nothing
     /// more on this machine. One that couldn't be listed at all for lack of permission (it opens,
@@ -553,7 +711,14 @@ impl<H> DirSink<'_, H> {
         }
     }
 
-    fn report(&self, error: &io::Error, what: impl Display) {
+    /// Report that reading the directory panicked, with `payload`: its message goes to stderr with
+    /// the directory's path, and the scan ends [`ScanOutcome::Incomplete`], as when listing it
+    /// fails.
+    fn panicked(&self, payload: &(dyn Any + Send)) {
+        self.report(panic_message(payload), "reading it panicked");
+    }
+
+    fn report(&self, error: impl Display, what: impl Display) {
         eprintln!(
             "Can't read {}: {what}: {error}",
             plain_path(Path::new(self.dir_path)).display()
@@ -574,6 +739,16 @@ impl<H> DirSink<'_, H> {
             self.shared.queue.record_progress();
         }
     }
+}
+
+/// The message a panic was raised with: `panic!("literal")` raises a `&str`, and a formatted one a
+/// `String`; anything else (`panic_any`) has none to show.
+fn panic_message(payload: &(dyn Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("no message")
 }
 
 struct QueueState<T> {
@@ -691,16 +866,17 @@ impl<T> WorkQueue<T> {
         self.idle.notify_all();
     }
 
-    /// Block until the work is done, the caller's flag cancels it, or no progress has been made for
-    /// `stall_timeout`; in that last case call `on_stall`, then cancel the queue.
-    fn wait(&self, stall_timeout: Duration, on_stall: impl FnOnce()) -> ScanOutcome {
+    /// Block until the work is done, the caller's flag cancels it (seen within a poll interval), or
+    /// no progress has been made for the stall timeout; in that last case call `on_stall`, then
+    /// cancel the queue.
+    fn wait(&self, timing: Timing, on_stall: impl FnOnce()) -> ScanOutcome {
         let mut last_progress = self.progress.load(Ordering::Relaxed);
         let mut quiet = Duration::ZERO;
         let mut state = self.state.lock().unwrap();
         loop {
             state = self
                 .idle
-                .wait_timeout_while(state, POLL_INTERVAL, |state| {
+                .wait_timeout_while(state, timing.poll_interval, |state| {
                     state.pending != 0 && !self.cancelled.load(Ordering::Relaxed)
                 })
                 .unwrap()
@@ -723,8 +899,8 @@ impl<T> WorkQueue<T> {
                 quiet = Duration::ZERO;
                 continue;
             }
-            quiet += POLL_INTERVAL;
-            if quiet >= stall_timeout {
+            quiet += timing.poll_interval;
+            if quiet >= timing.stall_timeout {
                 drop(state);
                 eprintln!("Scan stalled, finishing with partial results");
                 on_stall();
@@ -745,6 +921,22 @@ mod tests {
     fn queue<T>() -> WorkQueue<T> {
         WorkQueue::new(Arc::default())
     }
+
+    /// A stall after `stall_timeout`, looked for every `poll_interval`.
+    fn timing(stall_timeout: Duration, poll_interval: Duration) -> Timing {
+        Timing {
+            stall_timeout,
+            poll_interval,
+        }
+    }
+
+    /// Long enough that only a wakeup, not a poll, can end a wait in a test, however loaded the
+    /// machine running it.
+    const NEVER: Duration = Duration::from_secs(10);
+
+    /// The most a test allows for what should take a few milliseconds: half of `NEVER`, so it fails
+    /// only if the wait ran out instead of being woken, not because the machine is busy.
+    const PROMPTLY: Duration = Duration::from_secs(5);
 
     fn pending<T>(q: &WorkQueue<T>) -> usize {
         q.state.lock().unwrap().pending
@@ -882,15 +1074,11 @@ mod tests {
         };
         let started = Instant::now();
         assert_eq!(
-            q.wait(STALL_TIMEOUT, || panic!("no stall expected")),
+            q.wait(timing(STALL_TIMEOUT, NEVER), || panic!("no stall expected")),
             ScanOutcome::Complete
         );
-        // Well under the polling interval: completion wakes the waiter directly.
-        assert!(
-            started.elapsed() < Duration::from_millis(150),
-            "took {:?}",
-            started.elapsed()
-        );
+        // Well under the poll interval: completion wakes the waiter directly.
+        assert!(started.elapsed() < PROMPTLY, "took {:?}", started.elapsed());
         worker.join().unwrap();
     }
 
@@ -906,15 +1094,14 @@ mod tests {
         };
         cancel.store(true, Ordering::Relaxed);
         let started = Instant::now();
+        // Nothing wakes the waiter for the caller's flag: it sees it at its next poll.
         assert_eq!(
-            q.wait(STALL_TIMEOUT, || panic!("no stall expected")),
+            q.wait(timing(STALL_TIMEOUT, Duration::from_millis(10)), || panic!(
+                "no stall expected"
+            )),
             ScanOutcome::Cancelled
         );
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "took {:?}",
-            started.elapsed()
-        );
+        assert!(started.elapsed() < PROMPTLY, "took {:?}", started.elapsed());
         assert_eq!(blocked.join().unwrap(), None, "a blocked worker must be released");
     }
 
@@ -924,7 +1111,9 @@ mod tests {
         q.push(vec![1]);
         let _stuck = q.take().unwrap(); // never finished, no progress recorded
         let reported = AtomicBool::new(false);
-        let outcome = q.wait(Duration::from_millis(400), || reported.store(true, Ordering::Relaxed));
+        let outcome = q.wait(timing(Duration::from_millis(100), Duration::from_millis(10)), || {
+            reported.store(true, Ordering::Relaxed)
+        });
         assert_eq!(outcome, ScanOutcome::Stalled);
         assert!(
             reported.load(Ordering::Relaxed),
@@ -943,14 +1132,18 @@ mod tests {
             let q = Arc::clone(&q);
             thread::spawn(move || {
                 let _ = q.take().unwrap();
-                for _ in 0..20 {
-                    thread::sleep(Duration::from_millis(50)); // 1s in all, past the timeout below
+                // Progress every 10ms for 2s in all, twice the stall timeout below: only a worker
+                // kept off the CPU for a whole second could look stuck.
+                for _ in 0..200 {
+                    thread::sleep(Duration::from_millis(10));
                     q.record_progress();
                 }
                 q.finish_one();
             })
         };
-        let outcome = q.wait(Duration::from_millis(400), || panic!("reading is progress"));
+        let outcome = q.wait(timing(Duration::from_secs(1), Duration::from_millis(10)), || {
+            panic!("reading is progress")
+        });
         assert_eq!(outcome, ScanOutcome::Complete);
         worker.join().unwrap();
     }
@@ -965,7 +1158,8 @@ mod tests {
         let _last = q.take().unwrap();
         let waiter = {
             let q = Arc::clone(&q);
-            thread::spawn(move || q.wait(STALL_TIMEOUT, || panic!("no stall expected")))
+            // Never polling, so it's the last `finish_one` that wakes it.
+            thread::spawn(move || q.wait(timing(STALL_TIMEOUT, NEVER), || panic!("no stall expected")))
         };
         thread::sleep(Duration::from_millis(20)); // the waiter is blocked on `idle`
         cancel.store(true, Ordering::Relaxed);
@@ -1010,7 +1204,8 @@ mod tests {
             Arc::default(),
             4,
             fake_read_dir(Arc::clone(tree)),
-        );
+        )
+        .unwrap();
         let events: Vec<_> = rx.iter().collect();
         let Some(&ScanEvent::ScanDone { outcome }) = events.last() else {
             panic!("the last event must be ScanDone: {events:?}");
@@ -1099,7 +1294,8 @@ mod tests {
                 sink.file("a", 10, 0, None);
                 sink.list_failed(&io::Error::other("I/O error"), "listing it");
             },
-        );
+        )
+        .unwrap();
         let events: Vec<_> = rx.iter().collect();
         assert!(matches!(
             events.last(),
@@ -1113,6 +1309,108 @@ mod tests {
                 .any(|event| matches!(event, ScanEvent::Dir { files, .. } if files.len() == 1)),
             "what was read is still sent"
         );
+    }
+
+    /// The buffer a `read_dir` reads into is aligned for the records a listing call writes there.
+    #[test]
+    fn the_read_buffer_is_8_aligned() {
+        let buffers = Arc::new(Mutex::new(Vec::new()));
+        let (tx, _rx) = mpsc::channel();
+        run_scan(Started::new("/root".into(), tx), 1, 1, Arc::default(), 2, {
+            let buffers = Arc::clone(&buffers);
+            move |job: &DirJob<u64>, buffer: &mut [u8], sink: &mut DirSink<'_, u64>| {
+                buffers
+                    .lock()
+                    .unwrap()
+                    .push((buffer.as_ptr().align_offset(8), buffer.len()));
+                if job.handle < 20 {
+                    sink.dir(job.handle + 1, "d", job.handle + 1);
+                }
+            }
+        })
+        .unwrap();
+        let buffers = buffers.lock().unwrap();
+        assert_eq!(buffers.len(), 20);
+        assert!(
+            buffers.iter().all(|&buffer| buffer == (0, READ_BUFFER_SIZE)),
+            "{buffers:?}"
+        );
+    }
+
+    /// A system that won't start every thread asked for scans with those it did start, and one that
+    /// won't start any fails the scan.
+    #[test]
+    fn a_scan_goes_on_with_the_threads_it_could_start() {
+        let refused = || io::Error::from(ErrorKind::WouldBlock);
+        let mut started = Vec::new();
+        let count = start_workers(4, |index| {
+            if index == 2 {
+                return Err(refused());
+            }
+            started.push(index);
+            Ok(())
+        });
+        assert_eq!(count.unwrap(), 2);
+        assert_eq!(started, [0, 1], "none tried after the first refused");
+
+        let error = start_workers(4, |_| Err(refused())).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::WouldBlock);
+        assert!(error.to_string().starts_with("can't start a thread"), "{error}");
+    }
+
+    /// A `read_dir` that panics doesn't take its worker with it: the scan goes on, on its one
+    /// thread, to read the subdirectory found before the panic, and ends incomplete, not stalled,
+    /// with what the directory held until then.
+    #[test]
+    fn a_read_that_panicked_makes_the_scan_incomplete() {
+        let (tx, rx) = mpsc::channel();
+        run_scan_timed(
+            Started::new("/root".into(), tx),
+            1,
+            1,
+            Arc::default(),
+            1,
+            timing(NEVER, Duration::from_millis(10)),
+            |job: &DirJob<u64>, _: &mut [u8], sink: &mut DirSink<'_, u64>| {
+                sink.file("a", 10, 0, None);
+                if job.handle == 1 {
+                    sink.dir(2, "sub", 2);
+                    panic!("an entry it didn't expect");
+                }
+            },
+        )
+        .unwrap();
+        let events: Vec<_> = rx.iter().collect();
+        assert!(
+            matches!(
+                events.last(),
+                Some(ScanEvent::ScanDone {
+                    outcome: ScanOutcome::Incomplete
+                })
+            ),
+            "{events:?}"
+        );
+        for id in [1, 2] {
+            assert!(
+                events.iter().any(
+                    |event| matches!(event, ScanEvent::Dir { id: dir, files, .. } if *dir == id && files.len() == 1)
+                ),
+                "directory {id} is sent with its file: {events:?}"
+            );
+        }
+    }
+
+    /// A panic's message, whichever way it was raised, is what the report shows.
+    #[test]
+    fn a_panic_is_reported_with_its_message() {
+        let message = |payload: Box<dyn Any + Send>| panic_message(&*payload).to_owned();
+        assert_eq!(message(Box::new("literal")), "literal");
+        assert_eq!(message(Box::new(format!("formatted {}", 1))), "formatted 1");
+        assert_eq!(message(Box::new(42)), "no message");
+
+        let shared = shared();
+        sink(&shared, "/a").panicked(&"literal");
+        assert!(shared.failed.load(Ordering::Relaxed), "the scan ends incomplete");
     }
 
     /// A second name of a file already counted adds no bytes, but its directory is as new as it.
@@ -1147,12 +1445,17 @@ mod tests {
         };
         let (tx, rx) = mpsc::channel();
         let started = Instant::now();
-        run_scan(Started::new("/root".into(), tx), (), 1, cancel, 4, read_dir);
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "took {:?}",
-            started.elapsed()
-        );
+        run_scan_timed(
+            Started::new("/root".into(), tx),
+            (),
+            1,
+            cancel,
+            4,
+            timing(STALL_TIMEOUT, Duration::from_millis(10)),
+            read_dir,
+        )
+        .unwrap();
+        assert!(started.elapsed() < PROMPTLY, "took {:?}", started.elapsed());
         // The channel closes with `ScanDone`, even though workers may still be inside directories.
         let events: Vec<_> = rx.iter().collect();
         assert!(matches!(
@@ -1164,12 +1467,76 @@ mod tests {
         assert!(events.len() < 1000, "the walk must stop: {} events", events.len());
     }
 
+    /// Sends on its channel when dropped: by `run_scan`'s `read_dir`, once no worker holds it any
+    /// more, so every worker has finished its last directory.
+    struct DropSignal(mpsc::Sender<()>);
+
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    /// A worker stuck in a directory past the stall timeout ends the scan `Stalled`, and what it
+    /// finds once it gets going again is dropped: `ScanDone` is the last event.
+    #[test]
+    fn a_stalled_scan_drops_what_the_stuck_worker_finds_later() {
+        let (unblock, blocked) = mpsc::channel::<()>();
+        let blocked = Mutex::new(blocked);
+        let (workers_done, all_gone) = mpsc::channel();
+        let signal = DropSignal(workers_done);
+        let read_dir = move |job: &DirJob<u64>, _: &mut [u8], sink: &mut DirSink<'_, u64>| {
+            let _keep = &signal;
+            match job.handle {
+                1 => sink.dir(2, "stuck", 2),
+                _ => {
+                    // A dead network mount: no progress until the test lets it go.
+                    blocked.lock().unwrap().recv().unwrap();
+                    sink.file("late", 10, 0, None);
+                }
+            }
+        };
+        let (tx, rx) = mpsc::channel();
+        run_scan_timed(
+            Started::new("/root".into(), tx),
+            1,
+            1,
+            Arc::default(),
+            2,
+            timing(Duration::from_millis(100), Duration::from_millis(10)),
+            read_dir,
+        )
+        .unwrap();
+
+        unblock.send(()).unwrap();
+        all_gone
+            .recv_timeout(NEVER)
+            .expect("the stuck worker finishes once unblocked");
+        let events: Vec<_> = rx.iter().collect();
+        assert!(
+            matches!(
+                events.last(),
+                Some(ScanEvent::ScanDone {
+                    outcome: ScanOutcome::Stalled
+                })
+            ),
+            "{events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event, ScanEvent::Dir { id: 2, .. })),
+            "the stuck directory's late Dir is dropped: {events:?}"
+        );
+        assert!(events.iter().any(|event| matches!(event, ScanEvent::Dir { id: 1, .. })));
+    }
+
     fn shared() -> Shared<()> {
         Shared {
             queue: queue(),
             tx: RwLock::new(None),
-            visited_dirs: DashSet::new(),
-            visited_files: DashSet::new(),
+            visited_dirs: NodeSet::default(),
+            visited_files: NodeSet::default(),
             failed: AtomicBool::new(false),
         }
     }
@@ -1179,6 +1546,7 @@ mod tests {
             shared,
             dir_id: 2,
             dir_path,
+            children_base: None,
             root: false,
             files: DirFiles::default(),
             children: Vec::new(),
@@ -1242,15 +1610,49 @@ mod tests {
 
     #[test]
     fn child_paths_join_with_one_separator() {
-        let shared = shared();
         let sep = MAIN_SEPARATOR;
         for (dir, expected) in [
             (format!("{sep}"), format!("{sep}name")),
             (format!("{sep}a"), format!("{sep}a{sep}name")),
             (format!("C:{sep}"), format!("C:{sep}name")),
         ] {
-            assert_eq!(sink(&shared, &dir).child_path("name"), expected);
+            let shared = shared();
+            let mut sink = sink(&shared, &dir);
+            assert_eq!(sink.path(), Path::new(&dir));
+            sink.dir(3, "name", ());
+            let mut path = String::from("what the buffer held before");
+            sink.children[0].write_path(&mut path);
+            assert_eq!(path, expected);
         }
+    }
+
+    /// Siblings share their parent's path rather than each holding a copy, and a directory without
+    /// subdirectories makes none.
+    #[test]
+    fn siblings_share_their_parents_path() {
+        let shared = shared();
+        let mut sink = sink(&shared, "/a");
+        sink.file("f", 1, 0, None);
+        assert!(sink.children_base.is_none());
+        sink.dir(3, "b", ());
+        sink.dir(4, "c", ());
+        let [b, c] = &sink.children[..] else { panic!() };
+        assert!(Arc::ptr_eq(&b.base, &c.base));
+    }
+
+    /// The root's path is its own, not its name joined onto it.
+    #[test]
+    fn the_roots_path_is_the_scan_root() {
+        let root = DirJob {
+            handle: (),
+            name: "projects".into(),
+            id: 1,
+            parent_id: 0,
+            base: "/home/user/projects".into(),
+        };
+        let mut path = String::new();
+        root.write_path(&mut path);
+        assert_eq!(path, "/home/user/projects");
     }
 
     /// One read from the OS can return tens of thousands of entries, each needing a syscall of its

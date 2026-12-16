@@ -14,7 +14,8 @@ Fast, cross-platform disk usage analyzer with an interactive treemap GUI.
 
 - **Multi-threaded scanning** using platform-native APIs for maximum speed
   - macOS: `getattrlistbulk` for batch directory + metadata reads
-  - Linux: `getdents64` + `statx` via raw syscalls
+  - Linux: `getdents64` + `statx` via raw syscalls, so it needs kernel 4.11 or later, the first
+    with `statx`
   - Windows: `GetFileInformationByHandleEx(FileIdBothDirectoryInfo)`; scanning a whole NTFS drive
     as administrator, it reads the drive's file index (the MFT) straight off the disk instead,
     several times faster
@@ -56,9 +57,12 @@ Or download an archive for your platform directly from the
 ### With Cargo
 
 ```sh
-cargo binstall rsdirstat   # fetches the prebuilt binaries from the GitHub release
-cargo install rsdirstat    # compiles from source (requires Rust 1.89+, edition 2024)
+cargo binstall rsdirstat           # fetches the prebuilt binaries from the GitHub release
+cargo install --locked rsdirstat   # compiles from source (requires Rust 1.89+, edition 2024)
 ```
+
+`--locked` builds with the dependency versions in the published `Cargo.lock`, the ones the
+release was tested with, rather than the newest each dependency allows.
 
 Every method installs two binaries: **`rsdirstat`** (the GUI server, with the web frontend
 embedded — a single self-contained binary, no extra files needed) and **`rsdirstat-cli`**
@@ -80,14 +84,17 @@ rsdirstat --no-open [path]     # don't auto-open the browser
 rsdirstat --wait [path]        # show a Start button instead of scanning at once (for profiling)
 ```
 
-`rsdirstat` prints the address it serves (`Listening on http://localhost:<port>/?token=…`) and
+`rsdirstat` prints the address it serves (`Listening on http://127.0.0.1:<port>/?token=…`) and
 opens it in your browser; with `--no-open`, open that address yourself. It stops on Ctrl-C, or by itself a few seconds after the last browser tab
 is closed (reloading the page is fine).
 
 The server only listens on `127.0.0.1`, and only answers the page it opened: the address carries
-a random token, made anew each run, which the page trades for a cookie, and requests from other
-websites open in your browser are refused. So neither other machines, nor other users on yours,
-nor other websites can read the file listing or start a scan. Nothing leaves your machine.
+a random token, made anew each run, which the browser trades for a cookie before it goes on to the
+page (so the token doesn't stay in the address bar), and requests from other websites open in your
+browser, or from pages that other servers on your machine serve, are refused. So neither other
+machines, nor other users on yours, nor other websites can read the file listing or start a scan.
+Nothing leaves your machine. (The address says `127.0.0.1`, not `localhost`: for that name a
+browser tries IPv6's `[::1]` first, where rsdirstat doesn't listen and another user could.)
 
 ### The treemap
 
@@ -141,7 +148,7 @@ The treemap and the CLI count every file once, at its size (its length, as `ls -
 - Folders you have no permission to read are left out quietly. A folder that can't be read in full
   for any other reason is reported in the terminal, and so is one that stops answering for 30
   seconds (a dead network mount, say), which ends the scan. Either way the scan is marked
-  incomplete, in the status bar and by the CLI.
+  incomplete, in the status bar and by the CLI, which then exits with status 1, as `du` does.
 
 ## Building
 

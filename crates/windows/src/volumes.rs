@@ -13,6 +13,7 @@ const DRIVE_FIXED: u32 = 3;
 /// someone answers it.
 pub fn list_volumes() -> Vec<VolumeInfo> {
     let mut volumes = Vec::new();
+    // SAFETY: it takes nothing, and only returns a bitmask of the drive letters in use.
     let drives = unsafe { GetLogicalDrives() };
 
     for i in 0..26u32 {
@@ -23,6 +24,7 @@ pub fn list_volumes() -> Vec<VolumeInfo> {
         let mount = format!("{}:\\", (b'A' + i as u8) as char);
         let root = wide(&mount);
 
+        // SAFETY: `root` is a NUL-terminated UTF-16 string, alive for the call.
         let drive_type = unsafe { GetDriveTypeW(root.as_ptr()) };
         if drive_type != DRIVE_FIXED && drive_type != DRIVE_REMOVABLE {
             continue;
@@ -32,12 +34,17 @@ pub fn list_volumes() -> Vec<VolumeInfo> {
         // volume's free space would leave nothing of it used.
         let mut free_bytes: u64 = 0;
         let mut total_bytes: u64 = 0;
+        // SAFETY: `root` is a NUL-terminated UTF-16 string, the two outputs are u64s valid for
+        // writes, and the third, the volume's free space, may be null when it isn't wanted.
         if unsafe { GetDiskFreeSpaceExW(root.as_ptr(), &mut free_bytes, &mut total_bytes, std::ptr::null_mut()) } == 0 {
             continue;
         }
 
         let mut name_buf = [0u16; 256];
         let mut fs_buf = [0u16; 64];
+        // SAFETY: `root` is a NUL-terminated UTF-16 string; each buffer is valid for writes of the
+        // length in u16s passed with it, which the call stays within, NUL included; the outputs
+        // not wanted are null, which it allows.
         let has_info = unsafe {
             GetVolumeInformationW(
                 root.as_ptr(),

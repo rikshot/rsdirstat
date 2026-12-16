@@ -57,7 +57,13 @@ fn is_automount_point(sx: &Statx) -> bool {
 /// `statx` the entry `name` of `dirfd`, from cached attributes where the filesystem keeps them.
 /// Through the raw syscall, which unlike glibc's wrapper needs no glibc 2.28.
 fn statx(dirfd: i32, name: &CStr, flags: libc::c_int, mask: u32) -> std::io::Result<Statx> {
+    // SAFETY: `struct statx` is integers, `statx_timestamp`s of integers, and padding arrays of
+    // integers, for all of which all zeroes is a valid value.
     let mut buf: Statx = unsafe { std::mem::zeroed() };
+    // SAFETY: statx(2) takes `(int dirfd, const char *pathname, int flags, unsigned int mask, struct
+    // statx *statxbuf)`, and each argument passes through `syscall` as that type: `name` is
+    // NUL-terminated and outlives the call, and `buf` is a `struct statx` of ours, which the kernel
+    // fills and writes no more than the size of.
     let ret = unsafe {
         libc::syscall(
             libc::SYS_statx,
@@ -170,7 +176,7 @@ pub fn scan(
             .threads
             .map_or_else(|| cpu_count() * THREADS_PER_CPU, NonZeroUsize::get),
         move |dir, buffer, sink| read_dir(dir, buffer, sink, root_filesystem, crossing.as_ref()),
-    );
+    )?;
     Ok(())
 }
 
@@ -192,45 +198,31 @@ fn read_dir(
     let stat_failed = |sink: &DirSink<'_, UnixDir>, name: &CStr, error: std::io::Error| {
         sink.entry_failed(&error, format_args!("statx {}", name.to_string_lossy()));
     };
+    // getdents64 takes the size as an unsigned int.
+    let size = libc::c_uint::try_from(buffer.len()).unwrap_or(libc::c_uint::MAX);
     loop {
+        // SAFETY: getdents64(2) takes `(unsigned int fd, struct linux_dirent64 *dirp, unsigned int
+        // count)`, and each argument passes through `syscall` as that type: `dir_fd` is the open
+        // directory's (and not negative), and the kernel writes at most `size` bytes to `buffer`,
+        // which holds at least that many.
         let nread = unsafe {
             libc::syscall(
                 libc::SYS_getdents64,
                 dir_fd,
                 buffer.as_mut_ptr() as *mut libc::c_void,
-                buffer.len(),
+                size,
             )
         };
-
-        if nread < 0 {
-            sink.list_failed(&std::io::Error::last_os_error(), "getdents64");
-            break;
-        }
-        if nread == 0 {
-            break;
-        }
-
-        let nread = nread as usize;
-        let mut offset = 0usize;
-
-        while offset < nread {
-            if offset + 20 > nread {
+        let nread = match usize::try_from(nread) {
+            Ok(0) => break,
+            Ok(nread) => nread,
+            Err(_) => {
+                sink.list_failed(&std::io::Error::last_os_error(), "getdents64");
                 break;
             }
+        };
 
-            // linux_dirent64: d_ino(8) + d_off(8) + d_reclen(2) + d_type(1) + d_name(...)
-            let d_reclen = u16::from_ne_bytes(buffer[offset + 16..offset + 18].try_into().unwrap()) as usize;
-            let d_type = buffer[offset + 18];
-
-            if d_reclen == 0 || offset + d_reclen > nread {
-                break;
-            }
-            let record = &buffer[offset..offset + d_reclen];
-            offset += d_reclen;
-
-            let Ok(name) = CStr::from_bytes_until_nul(&record[19..]) else {
-                continue;
-            };
+        for Dirent { name, d_type } in dirents(buffer, nread) {
             if matches!(name.to_bytes(), b"." | b"..") {
                 continue;
             }
@@ -301,9 +293,176 @@ fn read_dir(
     }
 }
 
+/// The size of a `linux_dirent64` before its name: `d_ino` (8 bytes), `d_off` (8), `d_reclen` (2)
+/// and `d_type` (1).
+const DIRENT_HEADER: usize = 19;
+
+/// One entry of a `getdents64` listing.
+struct Dirent<'a> {
+    name: &'a CStr,
+    /// Its type, `DT_UNKNOWN` if the filesystem doesn't say.
+    d_type: u8,
+}
+
+/// The entries `getdents64` put in the first `len` bytes of `buffer`: `linux_dirent64` records,
+/// each `d_reclen` bytes long, a NUL-terminated name after its header. The kernel frames them, so a
+/// length too short for a header and a name, or one that runs past `len`, can only be a misreading:
+/// the batch ends there rather than read on from a guess. A record whose name has no NUL is skipped.
+fn dirents(buffer: &[u8], len: usize) -> impl Iterator<Item = Dirent<'_>> {
+    let mut rest = &buffer[..len.min(buffer.len())];
+    std::iter::from_fn(move || {
+        loop {
+            let header = rest.get(..DIRENT_HEADER)?;
+            let reclen = usize::from(u16::from_ne_bytes([header[16], header[17]]));
+            let d_type = header[18];
+            let record = rest.get(..reclen).filter(|_| reclen > DIRENT_HEADER)?;
+            rest = &rest[reclen..];
+            if let Ok(name) = CStr::from_bytes_until_nul(&record[DIRENT_HEADER..]) {
+                return Some(Dirent { name, d_type });
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `linux_dirent64` record for `name`, `extra` NULs of padding after its own.
+    fn record(name: &[u8], d_type: u8, extra: usize) -> Vec<u8> {
+        let mut record = Vec::new();
+        record.extend_from_slice(&42u64.to_ne_bytes()); // d_ino
+        record.extend_from_slice(&0i64.to_ne_bytes()); // d_off
+        record.extend_from_slice(&0u16.to_ne_bytes()); // d_reclen, backfilled
+        record.push(d_type);
+        record.extend_from_slice(name);
+        record.resize(record.len() + 1 + extra, 0);
+        let reclen = record.len() as u16;
+        record[16..18].copy_from_slice(&reclen.to_ne_bytes());
+        record
+    }
+
+    /// The names and types `dirents` finds in the first `len` bytes of `buffer`.
+    fn listed(buffer: &[u8], len: usize) -> Vec<(String, u8)> {
+        dirents(buffer, len)
+            .map(|dirent| (dirent.name.to_string_lossy().into_owned(), dirent.d_type))
+            .collect()
+    }
+
+    #[test]
+    fn dirents_are_framed_by_their_lengths() {
+        let batch = [
+            record(b".", DT_DIR, 4),
+            record(b"src", DT_DIR, 4),
+            record(b"main.rs", DT_REG, 0),
+            record(b"odd", DT_UNKNOWN, 0),
+        ]
+        .concat();
+        let all = [(".", DT_DIR), ("src", DT_DIR), ("main.rs", DT_REG), ("odd", DT_UNKNOWN)]
+            .map(|(name, d_type)| (name.to_string(), d_type));
+        assert_eq!(listed(&batch, batch.len()), all);
+        // Only the bytes the kernel returned are read, and a record cut short ends them.
+        let two = record(b".", DT_DIR, 4).len() + record(b"src", DT_DIR, 4).len();
+        assert_eq!(listed(&batch, two), all[..2]);
+        assert_eq!(listed(&batch, two + 10), all[..2]);
+        assert_eq!(listed(&batch, batch.len() + 100), all);
+        assert!(listed(&batch, 0).is_empty());
+    }
+
+    /// A length too short for a header and a name, or that runs past the batch, ends it: never a
+    /// panic, nor a read of the next record from the middle of this one.
+    #[test]
+    fn a_record_length_that_cannot_frame_ends_the_batch() {
+        let good = record(b"src", DT_DIR, 0);
+        for reclen in [0, 1, DIRENT_HEADER as u16, 500, u16::MAX] {
+            let mut bad = record(b"main.rs", DT_REG, 0);
+            bad[16..18].copy_from_slice(&reclen.to_ne_bytes());
+            let batch = [good.as_slice(), &bad, &good].concat();
+            assert_eq!(
+                listed(&batch, batch.len()),
+                [("src".to_string(), DT_DIR)],
+                "d_reclen {reclen}"
+            );
+        }
+    }
+
+    /// A name without its NUL is skipped, and the records after it still read.
+    #[test]
+    fn a_name_without_its_nul_is_skipped() {
+        let mut bad = record(b"main.rs", DT_REG, 0);
+        bad.pop();
+        let reclen = bad.len() as u16;
+        bad[16..18].copy_from_slice(&reclen.to_ne_bytes());
+        let batch = [bad, record(b"src", DT_DIR, 0)].concat();
+        assert_eq!(listed(&batch, batch.len()), [("src".to_string(), DT_DIR)]);
+    }
+
+    /// A folder of its own for a test, under the system's temporary folder, removed when dropped.
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("rsdirstat-linux-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir(&path).expect("create a temporary folder");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The folders below the root and the files a scan of `root` finds, each sorted, once it has
+    /// read everything.
+    fn scan_tree(root: &Path) -> (Vec<String>, Vec<(String, u64)>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        scan(root, ScanOptions::default(), tx, Arc::default()).expect("scan");
+        let (mut dirs, mut files, mut outcome) = (Vec::new(), Vec::new(), None);
+        for event in rx {
+            match event {
+                ScanEvent::Dir {
+                    parent,
+                    name,
+                    files: found,
+                    ..
+                } => {
+                    // The root's parent is 0.
+                    if parent != 0 {
+                        dirs.push(name);
+                    }
+                    files.extend(found.into_iter().map(|file| (file.name, file.size)));
+                }
+                ScanEvent::ScanDone { outcome: done } => outcome = Some(done),
+                ScanEvent::ScanStart { .. } => {}
+            }
+        }
+        assert_eq!(outcome, Some(rsdirstat_core::scan::ScanOutcome::Complete));
+        dirs.sort();
+        files.sort();
+        (dirs, files)
+    }
+
+    /// Symlinks aren't followed or counted, as the README says: one to a file is no file of the
+    /// scan's, and one to a folder, outside the tree or above it, isn't read.
+    #[test]
+    fn symlinks_are_neither_followed_nor_counted() {
+        let outside = TempDir::new("symlinks-outside");
+        std::fs::write(outside.0.join("big.bin"), [0u8; 5000]).unwrap();
+        let root = TempDir::new("symlinks");
+        std::fs::write(root.0.join("file.bin"), [0u8; 100]).unwrap();
+        std::fs::create_dir(root.0.join("dir")).unwrap();
+        std::fs::write(root.0.join("dir/inner.bin"), [0u8; 10]).unwrap();
+        std::os::unix::fs::symlink("file.bin", root.0.join("to-file")).unwrap();
+        std::os::unix::fs::symlink(&outside.0, root.0.join("to-outside")).unwrap();
+        std::os::unix::fs::symlink("..", root.0.join("dir/to-parent")).unwrap();
+
+        let (dirs, files) = scan_tree(&root.0);
+        assert_eq!(dirs, ["dir"]);
+        assert_eq!(files, [("file.bin".into(), 100), ("inner.bin".into(), 10)]);
+    }
 
     /// /proc is a pseudo filesystem; the root's isn't.
     #[test]

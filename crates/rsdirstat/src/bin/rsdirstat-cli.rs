@@ -5,6 +5,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::io::Write;
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -18,7 +19,12 @@ mod scanning;
 use scanning::{ScanArgs, scanner};
 
 #[derive(Parser)]
-#[command(name = "rsdirstat-cli", version, about = "Blazing fast disk usage scanner")]
+#[command(
+    name = "rsdirstat-cli",
+    version,
+    about = "Blazing fast disk usage scanner",
+    after_help = "Exits with 1, as du does, when some folders couldn't be read and the results are incomplete."
+)]
 struct Args {
     /// Path to scan
     #[arg(default_value = ".")]
@@ -36,7 +42,9 @@ struct Args {
     scan: ScanArgs,
 }
 
-fn main() -> Result<()> {
+/// The results, then, like `du`, a failure if they're incomplete: a script sees what was found, and
+/// can tell it isn't everything.
+fn main() -> Result<ExitCode> {
     let Args {
         path,
         files: list_files,
@@ -92,7 +100,7 @@ fn main() -> Result<()> {
         handle.join().map_err(|_| anyhow::anyhow!("scan thread panicked"))??;
         tree.recompute_totals();
     }
-    if !tree.complete {
+    if !tree.is_complete() {
         eprintln!("Some folders couldn't be read (see above), so these results are incomplete.");
     }
 
@@ -103,15 +111,20 @@ fn main() -> Result<()> {
                 .into_sorted_vec()
                 .into_iter()
                 .map(|Reverse((size, parent, name))| (tree.full_path(parent).unwrap_or_default().join(name), size)),
-        )
+        )?;
     } else {
-        let mut dirs: Vec<(u64, u64)> = tree.nodes.iter().map(|(&id, node)| (id, node.size)).collect();
+        let mut dirs: Vec<(u64, u64)> = tree.nodes().iter().map(|(&id, node)| (id, node.size())).collect();
         top_n(&mut dirs, top, |&(_, size)| size);
         print_entries(
             dirs.iter()
                 .map(|&(id, size)| (tree.full_path(id).unwrap_or_default(), size)),
-        )
+        )?;
     }
+    Ok(if tree.is_complete() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 /// Keep only the `n` entries with the largest `key`, sorted largest first.

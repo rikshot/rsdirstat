@@ -1,5 +1,6 @@
 use super::dom::window_inner_size;
 use super::*;
+use crate::logic::{Look, leaf_font_size};
 
 impl TreemapApp {
     pub(super) fn schedule_tick(&mut self) -> Result<(), JsValue> {
@@ -32,28 +33,30 @@ impl TreemapApp {
     }
 
     pub(super) fn render(&mut self) -> Result<(), JsValue> {
-        if let Some(zoom_anim) = &self.view.zoom_anim {
+        let now = self.now();
+        if let Some(zoom_anim) = &mut self.view.zoom_anim {
             self.surface.ctx.set_fill_style_str(BACKGROUND);
             self.surface
                 .ctx
                 .fill_rect(0.0, 0.0, self.surface.canvas_width, self.surface.canvas_height);
-            let progress = ((self.now() - zoom_anim.start_time) / ZOOM_DURATION).min(1.0);
-            let interpolated = zoom_anim.plan.interpolate(ease_out(progress));
-            draw_rects(&self.surface.ctx, &interpolated, false)?;
+            let progress = ((now - zoom_anim.start_time) / ZOOM_DURATION).min(1.0);
+            zoom_anim
+                .plan
+                .interpolate_into(ease_out(progress), &mut zoom_anim.frame);
+            draw_zoom_frame(&self.surface.ctx, &zoom_anim.plan, &zoom_anim.frame)?;
             // `tick` keeps scheduling frames while the animation is live.
             if progress >= 1.0 {
                 self.view.zoom_anim = None;
                 self.view.buffer_dirty = true;
             }
         } else {
-            let start = self.now();
             let drew_buffer = self.view.buffer_dirty;
             if drew_buffer {
                 self.surface.buffer_context.set_fill_style_str(BACKGROUND);
                 self.surface
                     .buffer_context
                     .fill_rect(0.0, 0.0, self.surface.canvas_width, self.surface.canvas_height);
-                draw_rects(&self.surface.buffer_context, &self.view.rects, true)?;
+                draw_rects(&self.surface.buffer_context, &self.view.rects)?;
                 self.view.buffer_dirty = false;
                 self.surface
                     .canvas
@@ -74,7 +77,7 @@ impl TreemapApp {
             // The layouts that came in are drawn: what they took the page, so that the server sends
             // no more of them than it has time for.
             if drew_buffer && let Some(handled) = self.view.undrawn_cost.take() {
-                let ms = (handled + self.now() - start).round() as u32;
+                let ms = (handled + self.now() - now).round() as u32;
                 self.send_message(ClientMessage::Drawn { ms })?;
             }
         }
@@ -141,13 +144,20 @@ fn ease_out(progress: f64) -> f64 {
     1.0 - (1.0 - progress).powi(3)
 }
 
-fn inset_rect(rect: &RenderRect) -> (f64, f64, f64, f64) {
+/// The part of `bounds` a rect is drawn in: inside the `GAP` that separates it from its
+/// neighbours.
+fn inset(bounds: &Bounds) -> (f64, f64, f64, f64) {
     (
-        rect.x + GAP,
-        rect.y + GAP,
-        (rect.w - GAP * 2.0).max(0.0),
-        (rect.h - GAP * 2.0).max(0.0),
+        bounds.x + GAP,
+        bounds.y + GAP,
+        (bounds.w - GAP * 2.0).max(0.0),
+        (bounds.h - GAP * 2.0).max(0.0),
     )
+}
+
+/// Whether a rect is big enough to draw at all.
+fn is_drawn(bounds: &Bounds) -> bool {
+    bounds.w >= wire::MIN_DRAWN_SIDE && bounds.h >= wire::MIN_DRAWN_SIDE
 }
 
 fn truncate_label(ctx: &CanvasRenderingContext2d, label: &str, max_width: f64) -> Result<(String, f64), JsValue> {
@@ -174,11 +184,12 @@ fn truncate_label(ctx: &CanvasRenderingContext2d, label: &str, max_width: f64) -
 
 /// Tracks the last `fillStyle`/`font` set on the context so we can skip redundant assignments.
 /// Setting either re-parses a string in the engine (a CSS colour, a font shorthand), so deduping
-/// across colour-batched draws is a real saving.
+/// across colour-batched draws is a real saving. Both are `'static` strings, constant or interned
+/// (`hsl`, `label_font`), so none is made only to be compared.
 #[derive(Default)]
 struct DrawState {
     fill: Option<&'static str>,
-    font: Option<Box<str>>,
+    font: Option<&'static str>,
 }
 
 impl DrawState {
@@ -189,13 +200,34 @@ impl DrawState {
         }
     }
 
-    fn font(&mut self, ctx: &CanvasRenderingContext2d, font: &str) {
-        if self.font.as_deref() != Some(font) {
+    fn font(&mut self, ctx: &CanvasRenderingContext2d, font: &'static str) {
+        if self.font != Some(font) {
             ctx.set_font(font);
-            self.font = Some(font.into());
+            self.font = Some(font);
         }
     }
 }
+
+/// The labels' font at `size` px, bold for a name or regular for a file's size, formatted once per
+/// distinct value and then shared, as `hsl` shares colours: labels come in a handful of sizes, and
+/// a string made per label would only be compared and dropped.
+fn label_font(bold: bool, size: i32) -> &'static str {
+    thread_local! {
+        static CACHE: RefCell<HashMap<(bool, i32), &'static str>> = RefCell::new(HashMap::new());
+    }
+    CACHE.with(|cache| {
+        *cache.borrow_mut().entry((bold, size)).or_insert_with(|| {
+            let weight = if bold { "600 " } else { "" };
+            Box::leak(format!("{weight}{size}px {FONT}").into_boxed_str())
+        })
+    })
+}
+
+/// The labels' colours: white, less opaque for a size than for the name it goes with.
+const HEADER_NAME_FILL: &str = "rgba(255,255,255,0.85)";
+const HEADER_SIZE_FILL: &str = "rgba(255,255,255,0.45)";
+const LEAF_NAME_FILL: &str = "rgba(255,255,255,0.92)";
+const LEAF_SIZE_FILL: &str = "rgba(255,255,255,0.55)";
 
 /// Fill an axis-aligned box. Above `ROUND_MIN` in both dimensions we use a rounded `fill()` path
 /// (the corner radius is visible); below it a plain `fillRect`, which the rasterizer blits without
@@ -212,106 +244,52 @@ fn fill_shape(ctx: &CanvasRenderingContext2d, x: f64, y: f64, w: f64, h: f64) ->
     Ok(())
 }
 
-fn draw_container_label(
+/// Fill the body of the rect at `bounds`.
+fn fill_body(
     ctx: &CanvasRenderingContext2d,
     state: &mut DrawState,
-    rect: &RenderRect,
-    x: f64,
-    y: f64,
-    w: f64,
+    bounds: &Bounds,
+    fill: &'static str,
 ) -> Result<(), JsValue> {
-    if rect.header_height <= 0.0 {
+    let (x, y, w, h) = inset(bounds);
+    if w < 0.5 || h < 0.5 {
         return Ok(());
     }
-    let visible_header_height = rect.header_height - GAP;
-    let available_width = w - 8.0;
-    if available_width <= 20.0 || visible_header_height <= 8.0 {
-        return Ok(());
-    }
-    let font_size = 12.0f64.min((visible_header_height - 4.0).max(8.0)).round() as i32;
-    state.font(ctx, &format!("600 {font_size}px {FONT}"));
-    state.fill(ctx, "rgba(255,255,255,0.85)");
-    ctx.set_text_baseline("middle");
-    let (label, text_width) = truncate_label(ctx, &rect.name, available_width)?;
-    if text_width <= available_width {
-        ctx.fill_text(&label, x + 4.0, y + visible_header_height / 2.0)?;
-        let size_label = format_size(rect.size);
-        if text_width + ctx.measure_text(&format!("  {size_label}"))?.width() <= available_width {
-            state.fill(ctx, "rgba(255,255,255,0.45)");
-            ctx.fill_text(
-                &format!("  {size_label}"),
-                x + 4.0 + text_width,
-                y + visible_header_height / 2.0,
-            )?;
-        }
-    }
-    Ok(())
+    state.fill(ctx, fill);
+    fill_shape(ctx, x, y, w, h)
 }
 
-fn draw_leaf_label(
+/// Fill the header strip of the container at `bounds`, on top of its body.
+fn fill_header(
     ctx: &CanvasRenderingContext2d,
     state: &mut DrawState,
-    rect: &RenderRect,
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
+    bounds: &Bounds,
+    look: &Look,
 ) -> Result<(), JsValue> {
-    let available_width = w - 8.0;
-    let available_height = h - 4.0;
-    if available_width <= 28.0 || available_height <= 13.0 {
+    let (x, y, w, h) = inset(bounds);
+    let header_height = look.header_height - GAP;
+    if w < 4.0 || h < 4.0 || header_height <= 0.0 {
         return Ok(());
     }
-    let font_size = 14.0_f64
-        .min(
-            9.0_f64
-                .max((available_width / (rect.name.chars().count().max(1) as f64 * 0.6)).min(available_height * 0.45)),
-        )
-        .round() as i32;
-    state.font(ctx, &format!("600 {font_size}px {FONT}"));
-    state.fill(ctx, "rgba(255,255,255,0.92)");
-    ctx.set_text_baseline("top");
-    let (label, text_width) = truncate_label(ctx, &rect.name, available_width)?;
-    if text_width <= available_width {
-        ctx.fill_text(&label, x + 4.0, y + 3.0)?;
-    }
-
-    if available_height > 26.0 && rect.size > 0 {
-        let small_font_size = (font_size - 2).max(8);
-        state.font(ctx, &format!("{small_font_size}px {FONT}"));
-        state.fill(ctx, "rgba(255,255,255,0.55)");
-        let size_label = format_size(rect.size);
-        if ctx.measure_text(&size_label)?.width() <= available_width {
-            ctx.fill_text(&size_label, x + 4.0, y + 3.0 + font_size as f64 + 2.0)?;
-        }
-    }
-    Ok(())
+    state.fill(ctx, look.header_fill);
+    fill_shape(ctx, x, y, w, header_height)
 }
 
 /// Render all rects in colour-batched passes. Bodies are filled in depth order (a parent's
 /// background is drawn before the children that sit on top of it) and grouped by colour within a
 /// depth, so `fillStyle` is set roughly once per colour rather than once per rect. Rects have no
 /// borders: the `GAP` between them separates them (a hovered rect is outlined by the overlay).
-/// During the zoom animation `draw_labels` is false: text is the costliest per-rect
-/// work and is illegible mid-transition, so it is skipped until the view settles.
-fn draw_rects(ctx: &CanvasRenderingContext2d, rects: &[RenderRect], draw_labels: bool) -> Result<(), JsValue> {
+fn draw_rects(ctx: &CanvasRenderingContext2d, rects: &[RenderRect]) -> Result<(), JsValue> {
     let mut state = DrawState::default();
 
-    let mut order: Vec<usize> = (0..rects.len())
-        .filter(|&i| rects[i].w >= wire::MIN_DRAWN_SIDE && rects[i].h >= wire::MIN_DRAWN_SIDE)
-        .collect();
+    let mut order: Vec<usize> = (0..rects.len()).filter(|&i| is_drawn(&rects[i].bounds())).collect();
     // Colours are interned (`hsl`), so equal ones are the same string: grouping them by address
     // groups them as well as comparing their text, at a fraction of the cost.
     order.sort_unstable_by_key(|&i| (rects[i].depth, rects[i].fill.as_ptr()));
 
     // Pass 1 — bodies.
     for &i in &order {
-        let (x, y, w, h) = inset_rect(&rects[i]);
-        if w < 0.5 || h < 0.5 {
-            continue;
-        }
-        state.fill(ctx, rects[i].fill);
-        fill_shape(ctx, x, y, w, h)?;
+        fill_body(ctx, &mut state, &rects[i].bounds(), rects[i].fill)?;
     }
 
     // Pass 2 — container headers. Headers sit on their own body and never overlap other rects, so a
@@ -323,33 +301,135 @@ fn draw_rects(ctx: &CanvasRenderingContext2d, rects: &[RenderRect], draw_labels:
         .collect();
     headers.sort_unstable_by_key(|&i| rects[i].header_fill.as_ptr());
     for &i in &headers {
-        let (x, y, w, h) = inset_rect(&rects[i]);
-        if w < 4.0 || h < 4.0 {
-            continue;
-        }
-        let header_height = rects[i].header_height - GAP;
-        if header_height <= 0.0 {
-            continue;
-        }
-        state.fill(ctx, rects[i].header_fill);
-        fill_shape(ctx, x, y, w, header_height)?;
+        fill_header(ctx, &mut state, &rects[i].bounds(), &rects[i].look())?;
     }
 
     // Pass 3 — labels.
-    if draw_labels {
-        for &i in &order {
-            let (x, y, w, h) = inset_rect(&rects[i]);
-            if w < 4.0 || h < 4.0 {
-                continue;
-            }
-            if rects[i].kind.is_container() {
-                draw_container_label(ctx, &mut state, &rects[i], x, y, w)?;
-            } else {
-                draw_leaf_label(ctx, &mut state, &rects[i], x, y, w, h)?;
-            }
+    draw_labels(ctx, &mut state, rects, &order)
+}
+
+/// Draw a frame of a navigation zoom: the bodies and header strips of the rects at `frame`, as
+/// `draw_rects` would, in the order the plan sorted them in once for every frame. No labels: text
+/// is the costliest per-rect work and is illegible mid-transition, so it waits until the view
+/// settles.
+fn draw_zoom_frame(ctx: &CanvasRenderingContext2d, plan: &InterpolationPlan, frame: &[Bounds]) -> Result<(), JsValue> {
+    let mut state = DrawState::default();
+    for (index, bounds) in frame.iter().enumerate() {
+        if is_drawn(bounds) {
+            fill_body(ctx, &mut state, bounds, plan.look(index).fill)?;
         }
     }
+    for &index in plan.headers() {
+        if is_drawn(&frame[index]) {
+            fill_header(ctx, &mut state, &frame[index], plan.look(index))?;
+        }
+    }
+    Ok(())
+}
 
+/// A container's size, drawn after its name in the header strip, once every name is drawn.
+struct HeaderSize {
+    font: &'static str,
+    text: String,
+    x: f64,
+    y: f64,
+}
+
+/// Draw the labels of the rects at `order`: a container's name and size in its header strip, and a
+/// file's (or a folder drawn as one block's) name and size at its top left.
+///
+/// Each kind of label is drawn in a pass of its own, by font size, so the context's font, fill
+/// and baseline are each set about once a pass rather than once or twice a label: setting any of
+/// them re-parses a string in the engine. Every label is white at some opacity, and white over
+/// white looks the same in either order, so this draws the same picture as labelling each rect in
+/// turn.
+fn draw_labels(
+    ctx: &CanvasRenderingContext2d,
+    state: &mut DrawState,
+    rects: &[RenderRect],
+    order: &[usize],
+) -> Result<(), JsValue> {
+    // The labelled rects, with the font size of their names.
+    let mut containers: Vec<(i32, usize)> = Vec::new();
+    let mut leaves: Vec<(i32, usize)> = Vec::new();
+    for &index in order {
+        let rect = &rects[index];
+        let (_, _, w, h) = inset(&rect.bounds());
+        if w < 4.0 || h < 4.0 {
+            continue;
+        }
+        if rect.kind.is_container() {
+            let visible_header_height = rect.header_height - GAP;
+            if rect.header_height > 0.0 && w - 8.0 > 20.0 && visible_header_height > 8.0 {
+                let font_size = 12.0f64.min((visible_header_height - 4.0).max(8.0)).round() as i32;
+                containers.push((font_size, index));
+            }
+        } else if let Some(font_size) = leaf_font_size(w - 8.0, h - 4.0, rect.name.chars().count()) {
+            leaves.push((font_size, index));
+        }
+    }
+    containers.sort_by_key(|&(font_size, _)| font_size);
+    leaves.sort_by_key(|&(font_size, _)| font_size);
+
+    // Containers' names, in the middle of their header strips, and then their sizes after them
+    // where both fit.
+    ctx.set_text_baseline("middle");
+    state.fill(ctx, HEADER_NAME_FILL);
+    let mut sizes = Vec::new();
+    for &(font_size, index) in &containers {
+        let rect = &rects[index];
+        let (x, y, w, _) = inset(&rect.bounds());
+        let available_width = w - 8.0;
+        let font = label_font(true, font_size);
+        state.font(ctx, font);
+        let (label, text_width) = truncate_label(ctx, &rect.name, available_width)?;
+        if text_width > available_width {
+            continue;
+        }
+        let middle = y + (rect.header_height - GAP) / 2.0;
+        ctx.fill_text(&label, x + 4.0, middle)?;
+        let text = format!("  {}", format_size(rect.size));
+        if text_width + ctx.measure_text(&text)?.width() <= available_width {
+            sizes.push(HeaderSize {
+                font,
+                text,
+                x: x + 4.0 + text_width,
+                y: middle,
+            });
+        }
+    }
+    state.fill(ctx, HEADER_SIZE_FILL);
+    for size in &sizes {
+        state.font(ctx, size.font);
+        ctx.fill_text(&size.text, size.x, size.y)?;
+    }
+
+    // Leaves' names at their tops, and then their sizes below, in a smaller, regular font.
+    ctx.set_text_baseline("top");
+    state.fill(ctx, LEAF_NAME_FILL);
+    for &(font_size, index) in &leaves {
+        let rect = &rects[index];
+        let (x, y, w, _) = inset(&rect.bounds());
+        let available_width = w - 8.0;
+        state.font(ctx, label_font(true, font_size));
+        let (label, text_width) = truncate_label(ctx, &rect.name, available_width)?;
+        if text_width <= available_width {
+            ctx.fill_text(&label, x + 4.0, y + 3.0)?;
+        }
+    }
+    state.fill(ctx, LEAF_SIZE_FILL);
+    for &(font_size, index) in &leaves {
+        let rect = &rects[index];
+        let (x, y, w, h) = inset(&rect.bounds());
+        if h - 4.0 <= 26.0 || rect.size == 0 {
+            continue;
+        }
+        state.font(ctx, label_font(false, (font_size - 2).max(8)));
+        let text = format_size(rect.size);
+        if ctx.measure_text(&text)?.width() <= w - 8.0 {
+            ctx.fill_text(&text, x + 4.0, y + 3.0 + font_size as f64 + 2.0)?;
+        }
+    }
     Ok(())
 }
 
@@ -363,7 +443,7 @@ fn draw_hover_overlay(
         let Some(rect) = rects.get(index) else {
             continue;
         };
-        let (x, y, w, h) = inset_rect(rect);
+        let (x, y, w, h) = inset(&rect.bounds());
         if w > 0.0 && h > 0.0 {
             let radius = RADIUS.min(w / 2.0).min(h / 2.0);
             if rect.header_height > 0.0 {
@@ -381,7 +461,7 @@ fn draw_hover_overlay(
     }
 
     if let Some(rect) = hovered_rect {
-        let (x, y, w, h) = inset_rect(rect);
+        let (x, y, w, h) = inset(&rect.bounds());
         if w > 0.0 && h > 0.0 {
             let radius = RADIUS.min(w / 2.0).min(h / 2.0);
             let fill_height = if rect.header_height > 0.0 {

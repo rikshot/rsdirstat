@@ -52,6 +52,76 @@ pub(crate) fn join_path(parts: &[&str], separator: char) -> String {
     path
 }
 
+/// The treemap canvas's accessible name: the folder it shows, as the breadcrumb names it, so a
+/// screen reader says where the view is after each zoom.
+pub(crate) fn treemap_label(breadcrumb: &[BreadcrumbEntry], separator: char) -> String {
+    if breadcrumb.is_empty() {
+        return "Treemap".into();
+    }
+    let names: Vec<&str> = breadcrumb.iter().map(|entry| entry.name.as_str()).collect();
+    format!("Treemap of {}", join_path(&names, separator))
+}
+
+/// The filter message for the toolbar's fields as typed: `extensions` comma-separated, `name` a
+/// part of a name, and a minimum size of `min_value` times `min_unit` bytes (the unit menu's
+/// values). A field that doesn't parse filters nothing, as an empty one doesn't.
+pub(crate) fn filter_message(extensions: &str, name: &str, min_value: &str, min_unit: &str) -> ClientMessage {
+    let extensions = extensions
+        .split(',')
+        .map(str::trim)
+        .filter(|extension| !extension.is_empty())
+        .map(Box::from)
+        .collect();
+    let min_value = min_value.parse::<f64>().unwrap_or(0.0);
+    let min_unit = min_unit.parse::<u64>().unwrap_or(1);
+    ClientMessage::Filter {
+        extensions,
+        min_size: (min_value * min_unit as f64).floor() as u64,
+        name_pattern: name.trim().to_string(),
+    }
+}
+
+/// Reconnection attempts before the page gives up: the server exits a few seconds after its last
+/// tab leaves, so one that stays away this long is gone, and a tab that kept asking would never
+/// say so.
+const MAX_RECONNECT_ATTEMPTS: u32 = 10;
+
+/// How long to wait, in ms, before reconnection attempt `attempt` (counted from 1), or `None` once
+/// there have been `MAX_RECONNECT_ATTEMPTS`. The wait doubles from 1s up to a cap of 30s (1, 2, 4,
+/// 8, 16, 30, 30, ...), so a server that is gone isn't asked again and again.
+pub(crate) fn reconnect_delay(attempt: u32) -> Option<u32> {
+    (attempt <= MAX_RECONNECT_ATTEMPTS).then(|| (1000u32 << attempt.saturating_sub(1).min(5)).min(30_000))
+}
+
+/// Where the tooltip goes, as `(left, top)`, for the pointer at `pointer`: 14px below and right of
+/// it, or flipped to above or left of it on an axis where it would come within 8px of the window's
+/// edge. `tooltip` is the tooltip's size and `window` the window's inner size.
+pub(crate) fn tooltip_position(pointer: (f64, f64), tooltip: (f64, f64), window: (f64, f64)) -> (f64, f64) {
+    let place = |pointer: f64, size: f64, window: f64| {
+        let after = pointer + 14.0;
+        if after + size > window - 8.0 {
+            pointer - size - 8.0
+        } else {
+            after
+        }
+    };
+    (
+        place(pointer.0, tooltip.0, window.0),
+        place(pointer.1, tooltip.1, window.1),
+    )
+}
+
+/// The font size, in px, of a file's name in a rect with `available_width` × `available_height`
+/// inside its padding, or `None` if the rect has no room for a label. As large as lets a name of
+/// `name_chars` characters fit across and fill under half the height, within 9 to 14px.
+pub(crate) fn leaf_font_size(available_width: f64, available_height: f64, name_chars: usize) -> Option<i32> {
+    if available_width <= 28.0 || available_height <= 13.0 {
+        return None;
+    }
+    let fit = (available_width / (name_chars.max(1) as f64 * 0.6)).min(available_height * 0.45);
+    Some(fit.clamp(9.0, 14.0).round() as i32)
+}
+
 /// A laid-out rect ready to draw: geometry (in f64 layout space) plus the colours derived from its
 /// hue. This is the single rect representation used throughout the client.
 #[derive(Clone, Debug, PartialEq)]
@@ -110,6 +180,64 @@ impl RenderRect {
             (self.parent_id, &self.name)
         }
     }
+
+    pub(crate) fn bounds(&self) -> Bounds {
+        Bounds {
+            x: self.x,
+            y: self.y,
+            w: self.w,
+            h: self.h,
+        }
+    }
+
+    pub(crate) fn look(&self) -> Look {
+        Look {
+            fill: self.fill,
+            header_fill: self.header_fill,
+            header_height: self.header_height,
+        }
+    }
+}
+
+/// A rect's box, in layout space.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Bounds {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+impl Bounds {
+    /// The box `progress` (0 to 1) of the way from this one to `to`.
+    fn lerp(self, to: Self, progress: f64) -> Self {
+        Self {
+            x: self.x + (to.x - self.x) * progress,
+            y: self.y + (to.y - self.y) * progress,
+            w: self.w + (to.w - self.w) * progress,
+            h: self.h + (to.h - self.h) * progress,
+        }
+    }
+
+    /// The box of no size at this one's centre, which a rect grows from as it enters a zoom and
+    /// shrinks to as it leaves one.
+    fn center(self) -> Self {
+        Self {
+            x: self.x + self.w * 0.5,
+            y: self.y + self.h * 0.5,
+            w: 0.0,
+            h: 0.0,
+        }
+    }
+}
+
+/// How a rect is drawn, apart from where: its colours and its header strip. All a zoom frame needs
+/// of a rect besides its box, as it draws no labels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Look {
+    pub fill: &'static str,
+    pub header_fill: &'static str,
+    pub header_height: f64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -119,16 +247,28 @@ pub(crate) struct HoverState {
     pub path_text: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-enum InterpolationStep {
-    Matched { from: RenderRect, to: RenderRect },
-    Entering { to: RenderRect },
-    Exiting { from: RenderRect },
+/// One rect's part in a zoom: its box moves from `from` to `to`, drawn with `look`. A rect in both
+/// layouts moves from where it was to where it goes; one only in the new layout grows from its
+/// centre, and one only in the old shrinks to its centre. Either way it keeps the look of the rect
+/// it becomes or, leaving, was.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct InterpolationStep {
+    from: Bounds,
+    to: Bounds,
+    look: Look,
+    depth: u8,
 }
 
+/// A navigation zoom, worked out once, when the layout it zooms to arrives, so that each of its
+/// frames only moves boxes, and none allocates or sorts anything.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct InterpolationPlan {
+    /// In the order a frame draws them, as a settled view draws its rects: by depth, a parent's
+    /// body before the children on top of it, then by fill, so each colour is set about once.
     steps: Vec<InterpolationStep>,
+    /// The indices into `steps` of the rects with a header strip, by its colour: the strips are
+    /// drawn in a pass of their own, after the bodies.
+    headers: Vec<usize>,
 }
 
 /// The topmost (last-drawn) rect under the cursor that `accept` takes.
@@ -168,15 +308,14 @@ pub(crate) fn build_hover_state(
     hovered_index: usize,
 ) -> HoverState {
     let hovered_rect = &rects[hovered_index];
-    let mut current_parent = hovered_rect.parent_id;
-    let mut hovered_ancestor_indices = Vec::new();
-    while let Some(index) = id_to_index.get(&current_parent).copied() {
-        let rect = &rects[index];
-        if rect.kind.is_container() {
-            hovered_ancestor_indices.push(index);
-        }
-        current_parent = rect.parent_id;
-    }
+    let parent_index = |rect: &RenderRect| id_to_index.get(&rect.parent_id).copied();
+    // No more steps than there are rects: a well-formed layout's parents end at its root, but a
+    // malformed one's could go round in a circle, and the page would hang on the first hover.
+    let hovered_ancestor_indices: Vec<usize> =
+        std::iter::successors(parent_index(hovered_rect), |&index| parent_index(&rects[index]))
+            .take(rects.len())
+            .filter(|&index| rects[index].kind.is_container())
+            .collect();
 
     let mut parts: Vec<&str> = Vec::with_capacity(breadcrumb.len() + hovered_ancestor_indices.len() + 1);
     parts.extend(breadcrumb.iter().map(|entry| entry.name.as_str()));
@@ -198,75 +337,60 @@ pub(crate) fn build_hover_state(
 
 impl InterpolationPlan {
     pub(crate) fn new(from: &[RenderRect], to: &[RenderRect]) -> Self {
-        let mut from_by_key = HashMap::with_capacity(from.len());
-        for rect in from {
-            from_by_key.insert(rect.key(), rect);
-        }
+        let from_by_key: HashMap<_, _> = from.iter().map(|rect| (rect.key(), rect)).collect();
         let mut seen = HashSet::with_capacity(to.len());
         let mut steps = Vec::with_capacity(to.len() + from.len());
 
         for to_rect in to {
             seen.insert(to_rect.key());
-            if let Some(from_rect) = from_by_key.get(&to_rect.key()) {
-                steps.push(InterpolationStep::Matched {
-                    from: (*from_rect).clone(),
-                    to: to_rect.clone(),
-                });
-            } else {
-                steps.push(InterpolationStep::Entering { to: to_rect.clone() });
-            }
+            let to_bounds = to_rect.bounds();
+            steps.push(InterpolationStep {
+                from: from_by_key
+                    .get(&to_rect.key())
+                    .map_or(to_bounds.center(), |from_rect| from_rect.bounds()),
+                to: to_bounds,
+                look: to_rect.look(),
+                depth: to_rect.depth,
+            });
         }
-
-        for from_rect in from {
-            if seen.contains(&from_rect.key()) {
-                continue;
-            }
-            steps.push(InterpolationStep::Exiting {
-                from: from_rect.clone(),
+        for from_rect in from.iter().filter(|rect| !seen.contains(&rect.key())) {
+            let from_bounds = from_rect.bounds();
+            steps.push(InterpolationStep {
+                from: from_bounds,
+                to: from_bounds.center(),
+                look: from_rect.look(),
+                depth: from_rect.depth,
             });
         }
 
-        Self { steps }
+        // Colours are interned (`hsl`), so equal ones are the same string: grouping them by
+        // address groups them as well as comparing their text, at a fraction of the cost. Stable,
+        // so rects that tie keep their layout order.
+        steps.sort_by_key(|step| (step.depth, step.look.fill.as_ptr()));
+        let mut headers: Vec<usize> = (0..steps.len())
+            .filter(|&index| steps[index].look.header_height > 0.0)
+            .collect();
+        headers.sort_by_key(|&index| steps[index].look.header_fill.as_ptr());
+        Self { steps, headers }
     }
 
-    pub(crate) fn interpolate(&self, progress: f64) -> Vec<RenderRect> {
-        let clamped_progress = progress.clamp(0.0, 1.0);
-        let inverse = 1.0 - clamped_progress;
-        let mut result = Vec::with_capacity(self.steps.len());
+    /// Write into `frame` the boxes of the rects `progress` (0 to 1) of the way through the zoom,
+    /// in the order to draw them. Only the boxes, into a buffer the animation keeps from frame to
+    /// frame: how each is drawn doesn't change, and is in `look`.
+    pub(crate) fn interpolate_into(&self, progress: f64, frame: &mut Vec<Bounds>) {
+        let progress = progress.clamp(0.0, 1.0);
+        frame.clear();
+        frame.extend(self.steps.iter().map(|step| step.from.lerp(step.to, progress)));
+    }
 
-        for step in &self.steps {
-            // Each arm keeps the colours/name/flags of the rect it is animating toward (or, for
-            // exits, the one it is leaving) and only the geometry is interpolated.
-            let rect = match step {
-                InterpolationStep::Matched { from, to } => {
-                    let mut rect = to.clone();
-                    rect.x = from.x + (to.x - from.x) * clamped_progress;
-                    rect.y = from.y + (to.y - from.y) * clamped_progress;
-                    rect.w = from.w + (to.w - from.w) * clamped_progress;
-                    rect.h = from.h + (to.h - from.h) * clamped_progress;
-                    rect
-                }
-                InterpolationStep::Entering { to } => {
-                    let mut rect = to.clone();
-                    rect.x = to.x + to.w * 0.5 * inverse;
-                    rect.y = to.y + to.h * 0.5 * inverse;
-                    rect.w = to.w * clamped_progress;
-                    rect.h = to.h * clamped_progress;
-                    rect
-                }
-                InterpolationStep::Exiting { from } => {
-                    let mut rect = from.clone();
-                    rect.x = from.x + from.w * 0.5 * clamped_progress;
-                    rect.y = from.y + from.h * 0.5 * clamped_progress;
-                    rect.w = from.w * inverse;
-                    rect.h = from.h * inverse;
-                    rect
-                }
-            };
-            result.push(rect);
-        }
+    /// How to draw the rect at `index` of a frame.
+    pub(crate) fn look(&self, index: usize) -> &Look {
+        &self.steps[index].look
+    }
 
-        result
+    /// The indices into a frame of the rects with a header strip, in the order to draw the strips.
+    pub(crate) fn headers(&self) -> &[usize] {
+        &self.headers
     }
 }
 
@@ -474,6 +598,29 @@ mod tests {
         assert_eq!(hover.path_text, "/tmp/src/nested/main.rs");
     }
 
+    /// A hovered rect's ancestors are found by walking up its parents, which a malformed layout
+    /// could make go round in a circle: the walk stops anyway.
+    #[test]
+    fn build_hover_state_survives_a_cycle_of_parents() {
+        let rects = [
+            rect(1, 2, 0.0, 0.0, 100.0, 100.0, "a"),
+            rect(2, 1, 0.0, 0.0, 50.0, 50.0, "b"),
+        ];
+        let hover = build_hover_state(&rects, &build_rect_index(&rects), &[], '/', 1);
+        assert_eq!(hover.hovered_ancestor_indices.len(), rects.len());
+    }
+
+    /// The boxes of the frame `progress` of the way through `plan`.
+    fn frame(plan: &InterpolationPlan, progress: f64) -> Vec<Bounds> {
+        let mut frame = vec![Bounds::default(); 7];
+        plan.interpolate_into(progress, &mut frame);
+        frame
+    }
+
+    fn bounds(x: f64, y: f64, w: f64, h: f64) -> Bounds {
+        Bounds { x, y, w, h }
+    }
+
     /// Files arrive without ids and are matched by folder and name: the same file moves between
     /// layouts, and a same-named file in another folder is a different one.
     #[test]
@@ -485,12 +632,14 @@ mod tests {
         };
         let from = vec![file(7, "a.rs", 0.0), file(7, "b.rs", 10.0)];
         let to = vec![file(7, "b.rs", 50.0), file(8, "a.rs", 90.0)];
-        let mid = InterpolationPlan::new(&from, &to).interpolate(0.5);
-
-        assert_eq!(mid.len(), 3);
-        assert_eq!((mid[0].name.as_str(), mid[0].x), ("b.rs", 30.0), "7/b.rs moves");
-        assert_eq!((mid[1].parent_id, mid[1].w), (8, 5.0), "8/a.rs enters");
-        assert_eq!((mid[2].parent_id, mid[2].w), (7, 5.0), "7/a.rs exits");
+        assert_eq!(
+            frame(&InterpolationPlan::new(&from, &to), 0.5),
+            [
+                bounds(30.0, 0.0, 10.0, 10.0), // 7/b.rs moves
+                bounds(92.5, 2.5, 5.0, 5.0),   // 8/a.rs enters
+                bounds(2.5, 2.5, 5.0, 5.0),    // 7/a.rs exits
+            ]
+        );
     }
 
     #[test]
@@ -503,17 +652,145 @@ mod tests {
             rect(1, 0, 50.0, 50.0, 50.0, 25.0, "a"),
             rect(3, 0, 0.0, 0.0, 20.0, 20.0, "c"),
         ];
-        let interpolated = InterpolationPlan::new(&from, &to).interpolate(0.5);
+        let plan = InterpolationPlan::new(&from, &to);
+        assert_eq!(
+            frame(&plan, 0.5),
+            [
+                bounds(25.0, 25.0, 75.0, 37.5),  // a moves
+                bounds(5.0, 5.0, 10.0, 10.0),    // c grows from its centre
+                bounds(112.5, 12.5, 25.0, 25.0), // b shrinks to its centre
+            ]
+        );
+        // From exactly the old layout to exactly the new one, whatever the progress says.
+        assert_eq!(
+            frame(&plan, -1.0),
+            [
+                bounds(0.0, 0.0, 100.0, 50.0),
+                bounds(10.0, 10.0, 0.0, 0.0),
+                bounds(100.0, 0.0, 50.0, 50.0),
+            ]
+        );
+        assert_eq!(
+            frame(&plan, 2.0),
+            [
+                bounds(50.0, 50.0, 50.0, 25.0),
+                bounds(0.0, 0.0, 20.0, 20.0),
+                bounds(125.0, 25.0, 0.0, 0.0),
+            ]
+        );
+    }
 
-        assert_eq!(interpolated.len(), 3);
-        assert_eq!(interpolated[0].id, 1);
-        assert_eq!(interpolated[0].x, 25.0);
-        assert_eq!(interpolated[0].w, 75.0);
+    /// A frame is drawn as a settled view is, parents first, so the plan sorts its rects by depth
+    /// once, and with them the rects whose header strips are drawn after.
+    #[test]
+    fn interpolation_plan_is_in_drawing_order() {
+        let at = |id, depth, x| {
+            let mut rect = rect(id, 0, x, 0.0, 10.0, 10.0, "r");
+            rect.depth = depth;
+            rect.fill = hsl(u16::from(depth), 50, 50);
+            rect.header_fill = hsl(u16::from(depth), 60, 60);
+            if depth == 3 {
+                rect.kind = RectKind::Dir;
+                rect.header_height = 0.0;
+            }
+            rect
+        };
+        let to = vec![at(1, 3, 0.0), at(2, 1, 10.0), at(3, 2, 20.0), at(4, 1, 30.0)];
+        let plan = InterpolationPlan::new(&to, &to);
+        let xs: Vec<f64> = frame(&plan, 1.0).iter().map(|bounds| bounds.x).collect();
+        assert_eq!(xs, [10.0, 30.0, 20.0, 0.0]);
+        let fills: Vec<&str> = (0..xs.len()).map(|index| plan.look(index).fill).collect();
+        assert_eq!(
+            fills,
+            ["hsl(1,50%,50%)", "hsl(1,50%,50%)", "hsl(2,50%,50%)", "hsl(3,50%,50%)"]
+        );
+        let mut headers = plan.headers().to_vec();
+        headers.sort_unstable();
+        assert_eq!(headers, [0, 1, 2], "the folder drawn as one block has no strip");
+    }
 
-        assert_eq!(interpolated[1].id, 3);
-        assert_eq!(interpolated[1].w, 10.0);
+    #[test]
+    fn treemap_label_names_the_folder_in_view() {
+        assert_eq!(treemap_label(&[], '/'), "Treemap");
+        let breadcrumb = [
+            BreadcrumbEntry {
+                id: 1,
+                name: "/".into(),
+            },
+            BreadcrumbEntry {
+                id: 2,
+                name: "usr".into(),
+            },
+        ];
+        assert_eq!(treemap_label(&breadcrumb, '/'), "Treemap of /usr");
+    }
 
-        assert_eq!(interpolated[2].id, 2);
-        assert_eq!(interpolated[2].w, 25.0);
+    #[test]
+    fn filter_message_reads_the_toolbar() {
+        assert_eq!(
+            filter_message(" mp4, ,JPG ,", "  main ", "1.5", "1024"),
+            ClientMessage::Filter {
+                extensions: vec!["mp4".into(), "JPG".into()],
+                min_size: 1536,
+                name_pattern: "main".into(),
+            }
+        );
+        // Empty or unreadable fields filter nothing.
+        assert_eq!(
+            filter_message("", "", "", "MiB"),
+            ClientMessage::Filter {
+                extensions: Vec::new(),
+                min_size: 0,
+                name_pattern: String::new(),
+            }
+        );
+        assert!(matches!(
+            filter_message("", "", "2", "x"),
+            ClientMessage::Filter { min_size: 2, .. }
+        ));
+        assert!(matches!(
+            filter_message("", "", "-3", "1"),
+            ClientMessage::Filter { min_size: 0, .. }
+        ));
+    }
+
+    #[test]
+    fn reconnect_delay_backs_off_then_gives_up() {
+        let delays: Vec<Option<u32>> = (1..=11).map(reconnect_delay).collect();
+        assert_eq!(
+            delays,
+            [1, 2, 4, 8, 16, 30, 30, 30, 30, 30]
+                .map(|seconds| Some(seconds * 1000))
+                .into_iter()
+                .chain([None])
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn tooltip_flips_away_from_the_windows_edges() {
+        let window = (1000.0, 800.0);
+        let tooltip = (200.0, 100.0);
+        assert_eq!(tooltip_position((100.0, 100.0), tooltip, window), (114.0, 114.0));
+        // Too near the right edge: left of the pointer, still below it.
+        assert_eq!(tooltip_position((900.0, 100.0), tooltip, window), (692.0, 114.0));
+        // Too near the bottom: above it.
+        assert_eq!(tooltip_position((100.0, 700.0), tooltip, window), (114.0, 592.0));
+        // Exactly fitting with the margin stays.
+        assert_eq!(tooltip_position((778.0, 678.0), tooltip, window), (792.0, 692.0));
+    }
+
+    #[test]
+    fn leaf_font_size_fits_the_name_within_bounds() {
+        assert_eq!(leaf_font_size(28.0, 100.0, 3), None, "too narrow");
+        assert_eq!(leaf_font_size(100.0, 13.0, 3), None, "too low");
+        assert_eq!(leaf_font_size(300.0, 300.0, 3), Some(14), "at most 14px");
+        assert_eq!(leaf_font_size(30.0, 300.0, 40), Some(9), "at least 9px");
+        // 120px for 10 characters is 20px each across, but 24px high allows 10.8px.
+        assert_eq!(leaf_font_size(120.0, 24.0, 10), Some(11));
+        // 66px for 10 characters is 11px each.
+        assert_eq!(leaf_font_size(66.0, 100.0, 10), Some(11));
+        // An empty name counts as one character.
+        assert_eq!(leaf_font_size(100.0, 100.0, 0), Some(14));
     }
 }

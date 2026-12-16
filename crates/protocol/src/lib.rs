@@ -1,3 +1,12 @@
+//! The wire protocol between the rsdirstat server and its WebAssembly page: the messages each sends
+//! over the WebSocket (`ServerMessage`, `ClientMessage`), the `/volumes` list (`VolumeInfo`), and how
+//! they are encoded. One crate for both sides, so the page in the binary always speaks the server's
+//! version of it, and a change to a message can't leave one side behind.
+//!
+//! A message is postcard, deflated when that makes it smaller, with a flag byte after it to say
+//! which. The page and the server agree on the rest: what the treemap's rects are, how high a
+//! folder's header is, how sizes are shown, and the limits on what each will take from the other.
+
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -291,39 +300,53 @@ const MAX_DECOMPRESSED: usize = 256 * 1024 * 1024;
 /// The most a client's message may unpack to. Real ones are a few KB at most (a long filter or
 /// path); the server's limit would let a ~250 KB frame make it fill 256 MiB for every message.
 const MAX_CLIENT_DECOMPRESSED: usize = 1024 * 1024;
+/// The most a client's message may take on the wire: what `ClientMessage::decode` takes at most,
+/// `MAX_CLIENT_DECOMPRESSED` and the flag byte. `pack` deflates a message only when that makes it
+/// smaller, so none it makes is longer. The server refuses a bigger WebSocket message or frame
+/// before reading it all, rather than buffer tens of MB only to have `decode` refuse them.
+pub const MAX_CLIENT_MESSAGE: usize = MAX_CLIENT_DECOMPRESSED + 1;
+/// The shortest payload `pack` tries to deflate. Below it deflate can't save anything worth having,
+/// and most of what's sent that small (a phase change, a viewport, a depth) can't be shrunk at all;
+/// trying would still set up a compressor, which allocates hundreds of KB, for every message.
+const MIN_DEFLATE: usize = 64;
+/// The flag byte at the end of a message: its payload went as it was.
+const RAW: u8 = 0;
+/// The flag byte at the end of a message: its payload was deflated.
+const DEFLATED: u8 = 1;
 
 /// `value` as it goes over the wire: postcard, packed.
 fn encode(value: &(impl Serialize + ?Sized)) -> Vec<u8> {
-    pack(&postcard::to_allocvec(value).expect("wire types always serialize"))
+    pack(postcard::to_allocvec(value).expect("wire types always serialize"))
 }
 
 /// A value `encode` made, or `None` if `data` isn't one or would unpack to more than `max` bytes.
+/// A raw payload is read where it lies, with no copy.
 fn decode<T: DeserializeOwned>(data: &[u8], max: usize) -> Option<T> {
-    postcard::from_bytes(&unpack(data, max)?).ok()
-}
-
-/// Prefix a payload with a 1-byte flag: 1 = deflated, 0 = raw. Compression is only kept when it
-/// actually shrinks the payload, so tiny control messages never expand.
-fn pack(bytes: &[u8]) -> Vec<u8> {
-    let compressed = miniz_oxide::deflate::compress_to_vec(bytes, COMPRESSION_LEVEL);
-    let mut out = Vec::with_capacity(compressed.len().min(bytes.len()) + 1);
-    if compressed.len() < bytes.len() {
-        out.push(1);
-        out.extend_from_slice(&compressed);
-    } else {
-        out.push(0);
-        out.extend_from_slice(bytes);
-    }
-    out
-}
-
-fn unpack(data: &[u8], max: usize) -> Option<Vec<u8>> {
-    let (&flag, rest) = data.split_first()?;
+    let (&flag, payload) = data.split_last()?;
     match flag {
-        0 if rest.len() <= max => Some(rest.to_vec()),
-        1 => miniz_oxide::inflate::decompress_to_vec_with_limit(rest, max).ok(),
+        RAW if payload.len() <= max => postcard::from_bytes(payload).ok(),
+        DEFLATED => {
+            let inflated = miniz_oxide::inflate::decompress_to_vec_with_limit(payload, max).ok()?;
+            postcard::from_bytes(&inflated).ok()
+        }
         _ => None,
     }
+}
+
+/// `payload` with a flag byte after it: `DEFLATED` if it went deflated, `RAW` if not. Deflated only
+/// when that shrinks it, so a message never grows by more than the flag. The flag goes last so it
+/// is pushed onto whichever buffer is sent, the deflated one or `payload` itself, and neither is
+/// copied.
+fn pack(mut payload: Vec<u8>) -> Vec<u8> {
+    if payload.len() >= MIN_DEFLATE {
+        let mut deflated = miniz_oxide::deflate::compress_to_vec(&payload, COMPRESSION_LEVEL);
+        if deflated.len() < payload.len() {
+            deflated.push(DEFLATED);
+            return deflated;
+        }
+    }
+    payload.push(RAW);
+    payload
 }
 
 #[cfg(test)]
@@ -482,7 +505,7 @@ mod tests {
         }
         let mut unknown = postcard::to_allocvec(&ClientMessage::ColorMode { mode: ColorMode::Age }).unwrap();
         *unknown.last_mut().unwrap() = 7;
-        assert_eq!(ClientMessage::decode(&pack(&unknown)), None);
+        assert_eq!(ClientMessage::decode(&pack(unknown)), None);
     }
 
     #[test]
@@ -529,7 +552,8 @@ mod tests {
         assert_eq!(client_roundtrip(long.clone()), long);
         let huge = filter("a".repeat(2 * MAX_CLIENT_DECOMPRESSED));
         assert_eq!(ClientMessage::decode(&huge.encode()), None, "deflated");
-        let raw = [&[0u8][..], &postcard::to_allocvec(&huge).unwrap()].concat();
+        let mut raw = postcard::to_allocvec(&huge).unwrap();
+        raw.push(RAW);
         assert_eq!(ClientMessage::decode(&raw), None, "raw");
         // A server's layout keeps its own, larger limit.
         let big_layout = ServerMessage::Layout(LayoutPayload {
@@ -625,10 +649,59 @@ mod tests {
         };
         let msg = ServerMessage::Layout(payload);
         let encoded = msg.encode();
-        // The repetitive rect stream should compress (flag byte 1).
-        assert_eq!(encoded[0], 1, "large layout should be deflated");
+        // The repetitive rect stream should compress.
+        assert_eq!(encoded.last(), Some(&DEFLATED), "large layout should be deflated");
         assert!(encoded.len() < postcard::to_allocvec(&msg).unwrap().len());
         assert_eq!(server_roundtrip(msg.clone()), msg);
+    }
+
+    /// A message too short for deflate to help goes as it is, with only the flag byte added, and so
+    /// does one deflate can't shrink.
+    #[test]
+    fn short_messages_go_raw() {
+        for msg in [ServerMessage::ScanStart, ServerMessage::PickerMode] {
+            let encoded = msg.encode();
+            assert_eq!(encoded.last(), Some(&RAW), "{msg:?}");
+            assert_eq!(encoded[..encoded.len() - 1], postcard::to_allocvec(&msg).unwrap());
+        }
+        // Not even tried below `MIN_DEFLATE`, however well it would deflate.
+        assert_eq!(pack(vec![0; MIN_DEFLATE - 1]).last(), Some(&RAW));
+        assert_eq!(pack(vec![0; MIN_DEFLATE]).last(), Some(&DEFLATED));
+        // Long enough to try, but random bytes don't deflate.
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let noise: Vec<u8> = (0..4096)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect();
+        let packed = pack(noise.clone());
+        assert_eq!(packed.last(), Some(&RAW));
+        assert_eq!(packed[..noise.len()], noise[..]);
+    }
+
+    /// The server's WebSocket limit (`MAX_CLIENT_MESSAGE`) never refuses a message the codec would
+    /// take: the largest takes exactly that, sent raw as another client than the page might.
+    #[test]
+    fn the_largest_client_message_fits_the_wire_limit() {
+        let filter = |length| ClientMessage::Filter {
+            extensions: Vec::new(),
+            min_size: 0,
+            name_pattern: "a".repeat(length),
+        };
+        let raw = |message: &ClientMessage| {
+            let mut raw = postcard::to_allocvec(message).unwrap();
+            raw.push(RAW);
+            raw
+        };
+        let overhead = postcard::to_allocvec(&filter(0x10000)).unwrap().len() - 0x10000;
+        let largest = filter(MAX_CLIENT_DECOMPRESSED - overhead);
+        assert_eq!(raw(&largest).len(), MAX_CLIENT_MESSAGE);
+        assert_eq!(ClientMessage::decode(&raw(&largest)), Some(largest));
+        let over = filter(MAX_CLIENT_DECOMPRESSED - overhead + 1);
+        assert_eq!(ClientMessage::decode(&raw(&over)), None, "a byte over");
     }
 
     #[test]
@@ -636,8 +709,10 @@ mod tests {
         assert!(ClientMessage::decode(&[]).is_none());
         assert!(ServerMessage::decode(&[]).is_none());
         // Flag byte present but body is not a valid message.
-        assert!(ClientMessage::decode(&[0, 0xff, 0xff, 0xff]).is_none());
+        assert!(ClientMessage::decode(&[0xff, 0xff, 0xff, RAW]).is_none());
+        // A deflated body that isn't deflate.
+        assert!(ClientMessage::decode(&[0xff, 0xff, 0xff, DEFLATED]).is_none());
         // Unknown compression flag.
-        assert!(ClientMessage::decode(&[2, 0, 0]).is_none());
+        assert!(ClientMessage::decode(&[0, 0, 2]).is_none());
     }
 }

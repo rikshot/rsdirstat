@@ -103,32 +103,51 @@ fn u16_at(bytes: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([bytes[at], bytes[at + 1]])
 }
 
-pub fn u32_at(bytes: &[u8], at: usize) -> u32 {
+fn u32_at(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
 }
 
-pub fn u64_at(bytes: &[u8], at: usize) -> u64 {
+fn u64_at(bytes: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
 }
 
-/// Where a record's fixup array is, and how many entries it has, if it looks like a record.
+/// Where a record's fixup array is, and how many entries it has, if it looks like a record: whole
+/// strides, its header there, and an array within it with the update sequence number and then one
+/// entry for each stride. An array that covers fewer strides would leave the others neither fixed
+/// up nor checked for a write caught halfway.
 fn fixup_array(record: &[u8]) -> Option<(usize, usize)> {
-    if record.len() < 0x30 || &record[..4] != b"FILE" {
+    if record.len() < 0x30 || !record.len().is_multiple_of(FIXUP_STRIDE) || &record[..4] != b"FILE" {
         return None;
     }
     let fixups = u16_at(record, 4) as usize;
     let fixup_count = u16_at(record, 6) as usize;
-    if fixup_count == 0 || fixups + 2 * fixup_count > record.len() || (fixup_count - 1) * FIXUP_STRIDE > record.len() {
+    if fixup_count != record.len() / FIXUP_STRIDE + 1 || fixups + 2 * fixup_count > record.len() {
         return None;
     }
     Some((fixups, fixup_count))
 }
 
-/// Whether a record as read from the disk was caught being rewritten. Each stride's last two bytes
-/// were swapped for the record's update sequence number, and the originals kept in the fixup array:
-/// a mismatch means that stride was written after the others. Read again, it won't be.
+/// Whether the record holds a file, rather than being free for reuse.
+fn in_use(record: &[u8]) -> bool {
+    u16_at(record, 0x16) & 1 != 0
+}
+
+/// Whether a record in use, as read from the disk, was caught being rewritten. Each stride's last
+/// two bytes were swapped for the record's update sequence number, and the originals kept in the
+/// fixup array: a mismatch means that stride was written after the others. Read again, it won't be.
+/// A record not in use holds nothing to miss, however it was read.
 pub fn is_torn(record: &[u8]) -> bool {
-    fixup_array(record).is_some_and(|(fixups, fixup_count)| torn(record, fixups, fixup_count))
+    fixup_array(record).is_some_and(|(fixups, fixup_count)| in_use(record) && torn(record, fixups, fixup_count))
+}
+
+/// How many of the records of `size` bytes in `read`, a read of the MFT whose first record is number
+/// `first`, are torn (`is_torn`), of those below `count`, the number the MFT's valid data holds. A
+/// read can run on past them, to its cluster's end, where nothing is a file the scan could miss.
+pub fn torn_records(read: &[u8], first: usize, size: usize, count: usize) -> usize {
+    read.chunks_exact(size)
+        .take(count.saturating_sub(first))
+        .filter(|record| is_torn(record))
+        .count()
 }
 
 /// `is_torn`, for a record whose fixup array has been found.
@@ -148,10 +167,10 @@ pub fn parse_record(record: &mut [u8]) -> Option<Record> {
         record[end - 2] = record[fixups + 2 * i];
         record[end - 1] = record[fixups + 2 * i + 1];
     }
-    let flags = u16_at(record, 0x16);
-    if flags & 1 == 0 {
+    if !in_use(record) {
         return None;
     }
+    let flags = u16_at(record, 0x16);
     let mut file = FileRecord {
         is_dir: flags & 2 != 0,
         sequence: u16_at(record, 0x10),
@@ -160,11 +179,13 @@ pub fn parse_record(record: &mut [u8]) -> Option<Record> {
     let base = u64_at(record, 0x20);
     let used = (u32_at(record, 0x18) as usize).min(record.len());
 
+    // Each attribute's offset and length come off the disk: compared by what is left of the record,
+    // as their sum could wrap a 32-bit usize.
     let mut offset = u16_at(record, 0x14) as usize;
     while offset + 16 <= used {
         let kind = u32_at(record, offset);
         let length = u32_at(record, offset + 4) as usize;
-        if kind == END_OF_ATTRIBUTES || length < 16 || offset + length > used {
+        if kind == END_OF_ATTRIBUTES || length < 16 || length > used - offset {
             break;
         }
         let attribute = &record[offset..offset + length];
@@ -177,8 +198,8 @@ pub fn parse_record(record: &mut [u8]) -> Option<Record> {
                 return &[][..];
             }
             let start = u16_at(attribute, 0x14) as usize;
-            let end = start + u32_at(attribute, 0x10) as usize;
-            attribute.get(start..end).unwrap_or(&[])
+            let end = start.checked_add(u32_at(attribute, 0x10) as usize);
+            end.and_then(|end| attribute.get(start..end)).unwrap_or(&[])
         };
         match kind {
             STANDARD_INFORMATION if resident => {
@@ -440,6 +461,7 @@ mod tests {
 
     /// One MFT record's bytes as they are on the disk, fixups and all.
     struct Builder {
+        size: usize,
         flags: u16,
         sequence: u16,
         base: u64,
@@ -449,11 +471,17 @@ mod tests {
     impl Builder {
         fn file(sequence: u16) -> Self {
             Self {
+                size: RECORD_SIZE,
                 flags: 1,
                 sequence,
                 base: 0,
                 attributes: Vec::new(),
             }
+        }
+
+        /// A record of `size` bytes rather than `RECORD_SIZE`: volumes on 4Kn disks have 4 KiB ones.
+        fn sized(self, size: usize) -> Self {
+            Self { size, ..self }
         }
 
         fn folder(sequence: u16) -> Self {
@@ -535,10 +563,19 @@ mod tests {
         }
 
         /// A sparse unnamed stream of which `on_disk` bytes of `allocated` are on the disk.
-        fn sparse_data(mut self, allocated: u64, on_disk: u64, size: u64) -> Self {
+        fn sparse_data(self, allocated: u64, on_disk: u64, size: u64) -> Self {
+            self.flagged_data(0x8000, allocated, on_disk, size)
+        }
+
+        /// A compressed unnamed stream, which takes `on_disk` bytes of the `allocated`.
+        fn compressed_data(self, allocated: u64, on_disk: u64, size: u64) -> Self {
+            self.flagged_data(0x0001, allocated, on_disk, size)
+        }
+
+        fn flagged_data(mut self, flags: u16, allocated: u64, on_disk: u64, size: u64) -> Self {
             self = self.large_data(0, allocated, size);
             let at = self.attributes.len() - 0x48;
-            self.attributes[at + 0x0C..at + 0x0E].copy_from_slice(&0x8000u16.to_le_bytes());
+            self.attributes[at + 0x0C..at + 0x0E].copy_from_slice(&flags.to_le_bytes());
             self.attributes[at + 0x40..at + 0x48].copy_from_slice(&on_disk.to_le_bytes());
             self
         }
@@ -550,23 +587,26 @@ mod tests {
         }
 
         fn build(self) -> Vec<u8> {
-            let mut record = vec![0u8; RECORD_SIZE];
+            let mut record = vec![0u8; self.size];
+            // The update sequence number, then one entry per stride; the attributes after them.
+            let fixup_count = self.size / FIXUP_STRIDE + 1;
+            let first = first_attribute(self.size);
             record[0..4].copy_from_slice(b"FILE");
             record[4..6].copy_from_slice(&0x30u16.to_le_bytes());
-            record[6..8].copy_from_slice(&3u16.to_le_bytes());
+            record[6..8].copy_from_slice(&(fixup_count as u16).to_le_bytes());
             record[0x10..0x12].copy_from_slice(&self.sequence.to_le_bytes());
-            record[0x14..0x16].copy_from_slice(&0x38u16.to_le_bytes());
+            record[0x14..0x16].copy_from_slice(&(first as u16).to_le_bytes());
             record[0x16..0x18].copy_from_slice(&self.flags.to_le_bytes());
             record[0x20..0x28].copy_from_slice(&self.base.to_le_bytes());
-            let end = 0x38 + self.attributes.len();
-            record[0x38..end].copy_from_slice(&self.attributes);
+            let end = first + self.attributes.len();
+            record[first..end].copy_from_slice(&self.attributes);
             record[end..end + 4].copy_from_slice(&END_OF_ATTRIBUTES.to_le_bytes());
             record[0x18..0x1C].copy_from_slice(&((end + 8) as u32).to_le_bytes());
             // Swap each stride's last two bytes for the update sequence number, keeping them in the
             // fixup array, as NTFS does before writing.
             let usn = [0x34, 0x12];
             record[0x30..0x32].copy_from_slice(&usn);
-            for i in 1..=2 {
+            for i in 1..fixup_count {
                 let stride_end = i * FIXUP_STRIDE;
                 let original = [record[stride_end - 2], record[stride_end - 1]];
                 record[0x30 + 2 * i..0x32 + 2 * i].copy_from_slice(&original);
@@ -576,12 +616,35 @@ mod tests {
         }
     }
 
+    /// Where `Builder` puts the first attribute of a record of `size` bytes: after its fixup array,
+    /// 8-aligned, as NTFS does.
+    fn first_attribute(size: usize) -> usize {
+        (0x30 + 2 * (size / FIXUP_STRIDE + 1)).next_multiple_of(8)
+    }
+
+    /// Where the attribute after the one at `at` starts, in a record `Builder` made.
+    fn next_attribute(record: &[u8], at: usize) -> usize {
+        at + u32_at(record, at + 4) as usize
+    }
+
+    /// `record` with the `N` bytes at `at` set to `bytes`.
+    fn patched<const N: usize>(record: &[u8], at: usize, bytes: [u8; N]) -> Vec<u8> {
+        let mut record = record.to_vec();
+        record[at..at + N].copy_from_slice(&bytes);
+        record
+    }
+
     fn parsed(builder: Builder) -> Option<Record> {
         parse_record(&mut builder.build())
     }
 
     fn base(builder: Builder) -> FileRecord {
-        match parsed(builder) {
+        base_of(builder.build())
+    }
+
+    /// The base record `record` holds, which it must.
+    fn base_of(mut record: Vec<u8>) -> FileRecord {
+        match parse_record(&mut record) {
             Some(Record::Base(file)) => file,
             other => panic!("expected a base record, got {other:?}"),
         }
@@ -614,6 +677,151 @@ mod tests {
         assert_eq!(parsed(Builder::unused().name(reference(ROOT_FOLDER, 5), "a")), None);
         let mut not_a_record = vec![0u8; RECORD_SIZE];
         assert_eq!(parse_record(&mut not_a_record), None);
+    }
+
+    #[test]
+    fn a_torn_record_counts_only_if_it_is_in_use() {
+        let mut freed = Builder::unused().name(reference(ROOT_FOLDER, 5), "a").build();
+        freed[RECORD_SIZE - 1] ^= 0xFF;
+        assert!(!is_torn(&freed), "nothing in it to miss");
+        assert_eq!(parse_record(&mut freed), None);
+    }
+
+    #[test]
+    fn torn_records_count_only_within_the_valid_data() {
+        let good = Builder::file(1).build();
+        let tear = |mut record: Vec<u8>| {
+            record[RECORD_SIZE - 1] ^= 0xFF;
+            record
+        };
+        let torn = tear(Builder::file(1).build());
+        let torn_free = tear(Builder::unused().build());
+        // Records 10 to 14: torn are 11 and 14, and 12, which isn't in use.
+        let read = [&good[..], &torn, &torn_free, &good, &torn].concat();
+        assert_eq!(torn_records(&read, 10, RECORD_SIZE, 15), 2);
+        assert_eq!(torn_records(&read, 10, RECORD_SIZE, 14), 1, "14 is past the valid data");
+        assert_eq!(torn_records(&read, 10, RECORD_SIZE, 5), 0);
+    }
+
+    /// A fixup array must cover every stride: one that leaves some out would let a stride written
+    /// halfway through a read pass unchecked, its last two bytes not restored.
+    #[test]
+    fn records_with_a_malformed_fixup_array_are_not_read() {
+        let record = Builder::file(1).name(reference(ROOT_FOLDER, 5), "a").data(5).build();
+        assert!(parse_record(&mut record.clone()).is_some());
+        // Where the array is: running past the record's end, or starting past it.
+        for fixups in [RECORD_SIZE as u16 - 4, RECORD_SIZE as u16, u16::MAX] {
+            let mut bad = patched(&record, 4, fixups.to_le_bytes());
+            assert!(!is_torn(&bad), "{fixups:#x}");
+            assert_eq!(parse_record(&mut bad), None, "{fixups:#x}");
+        }
+        // How many entries it has: none, or not the sequence number and one per stride. Two would
+        // leave the second stride out.
+        for count in [0u16, 1, 2, 4, u16::MAX] {
+            let mut bad = patched(&record, 6, count.to_le_bytes());
+            assert!(!is_torn(&bad), "{count}");
+            assert_eq!(parse_record(&mut bad), None, "{count}");
+        }
+    }
+
+    #[test]
+    fn records_that_are_not_whole_strides_are_not_read() {
+        let record = Builder::file(1).name(reference(ROOT_FOLDER, 5), "a").build();
+        for length in [0, 4, 0x2F, 0x30, FIXUP_STRIDE - 1, FIXUP_STRIDE + 1, RECORD_SIZE - 2] {
+            let mut short = record[..length].to_vec();
+            assert!(!is_torn(&short), "{length}");
+            assert_eq!(parse_record(&mut short), None, "{length}");
+        }
+    }
+
+    #[test]
+    fn four_kib_records_are_read_and_checked_to_their_last_stride() {
+        let builder = || {
+            Builder::file(2)
+                .sized(4096)
+                .modified(1_700_000_000)
+                // Puts the name across the end of the first stride.
+                .resident(0x40, "", &[0u8; 400])
+                .name(reference(40, 2), "four kib")
+                .large_data(0, 8192, 5000)
+        };
+        let file = base(builder());
+        assert_eq!(file.names, vec![(reference(40, 2), "four kib".into())]);
+        assert_eq!((file.sequence, file.size, file.mtime), (2, 5000, 1_700_000_000));
+        let mut torn = builder().build();
+        torn[4096 - 1] ^= 0xFF;
+        assert!(is_torn(&torn));
+        assert_eq!(parse_record(&mut torn), None);
+    }
+
+    #[test]
+    fn an_attribute_whose_length_is_wrong_ends_the_record() {
+        let record = Builder::file(1)
+            .modified(1000)
+            .name(reference(ROOT_FOLDER, 5), "a")
+            .build();
+        let name = next_attribute(&record, first_attribute(RECORD_SIZE));
+        let used = u32_at(&record, 0x18) as usize;
+        // Shorter than a header; running past the record's used bytes, by a little or (on a 32-bit
+        // target, wrapping past the end of memory) by a lot.
+        for length in [0, 15, (used - name) as u32 + 8, u32::MAX - 7, u32::MAX] {
+            let file = base_of(patched(&record, name + 4, length.to_le_bytes()));
+            assert_eq!(file.mtime, 1000, "what comes before is read: {length:#x}");
+            assert!(file.names.is_empty(), "{length:#x}");
+        }
+    }
+
+    #[test]
+    fn a_value_that_is_not_within_its_attribute_is_left_out() {
+        let record = Builder::file(1).name(reference(ROOT_FOLDER, 5), "name").data(5).build();
+        let name = first_attribute(RECORD_SIZE);
+        let name_length = u32_at(&record, name + 4) as usize;
+        // The value's offset past the attribute's end, or its length running past it.
+        for bad in [
+            patched(&record, name + 0x14, (name_length as u16 + 8).to_le_bytes()),
+            patched(&record, name + 0x14, u16::MAX.to_le_bytes()),
+            patched(&record, name + 0x10, (name_length as u32).to_le_bytes()),
+            patched(&record, name + 0x10, u32::MAX.to_le_bytes()),
+        ] {
+            let file = base_of(bad);
+            assert!(file.names.is_empty());
+            assert_eq!(file.size, 5, "the attributes after it are read");
+        }
+        // A name longer than the value holding it.
+        let file = base_of(patched(&record, name + 0x18 + 0x40, [5]));
+        assert!(file.names.is_empty());
+    }
+
+    #[test]
+    fn a_compressed_stream_counts_what_it_takes_on_the_disk() {
+        let file = base(Builder::file(1).compressed_data(65536, 12288, 60000));
+        assert_eq!((file.has_data, file.size, file.allocated), (true, 60000, 12288));
+    }
+
+    /// Whatever any byte of a record reads, parsing it doesn't panic: every offset and length in it
+    /// comes off the disk.
+    #[test]
+    fn no_byte_of_a_record_makes_parsing_it_panic() {
+        for size in [RECORD_SIZE, 4096] {
+            let record = Builder::folder(3)
+                .sized(size)
+                .information(1000, FILE_ATTRIBUTE_REPARSE_POINT)
+                .name_in(reference(ROOT_FOLDER, 5), "LONGFO~1", DOS_NAMESPACE)
+                .name(reference(ROOT_FOLDER, 5), "long folder name")
+                .resident(DATA, "Zone.Identifier", &[1u8; 30])
+                .data(20)
+                .compressed_data(65536, 4096, 60000)
+                .reparse(CLOUD_TAG_3)
+                .build();
+            for at in 0..size {
+                for value in [0x00, 0xFF] {
+                    let mut bytes = record.clone();
+                    bytes[at] = value;
+                    let _ = is_torn(&bytes);
+                    let _ = parse_record(&mut bytes);
+                }
+            }
+        }
     }
 
     #[test]

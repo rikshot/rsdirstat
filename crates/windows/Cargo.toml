@@ -5,8 +5,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 description = "Windows filesystem scanner for rsdirstat (GetFileInformationByHandleEx, or the NTFS MFT)"
 categories = ["filesystem", "os::windows-apis"]
+
+[lints]
+workspace = true
 
 # docs.rs builds on Linux by default; this crate only compiles for Windows, so point
 # its docs build at a Windows target (rustdoc type-checks without linking).

@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime};
 
 use futures_util::FutureExt;
@@ -37,7 +37,7 @@ pub fn tree_from(events: mpsc::Receiver<ScanEvent>) -> DirTree {
     for event in events {
         tree.apply(event);
     }
-    assert!(tree.complete, "the scan must read everything");
+    assert!(tree.is_complete(), "the scan must read everything");
     tree
 }
 
@@ -111,7 +111,7 @@ fn newest_mtime(path: &Path) -> SystemTime {
 
 pub struct TestServer {
     child: Child,
-    /// The address it prints, which starts a browser's session: `http://localhost:<port>/?token=…`.
+    /// The address it prints, which starts a browser's session: `http://127.0.0.1:<port>/?token=…`.
     pub url: String,
 }
 
@@ -141,16 +141,16 @@ impl TestServer {
         );
         let mut child = command.spawn().expect("failed to start rsdirstat");
 
+        // Every line the server writes goes on to the test's own stderr, which nextest shows when
+        // the test fails: a scan error, a panic or a missing frontend bundle is often the reason.
+        // The lines also come here, for the address, and for the failure message of a server that
+        // never prints one. Once the address is found nobody receives them, and the sends fail.
         let stderr = child.stderr.take().unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-
+        let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let mut sent = false;
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                if !sent && let Some(u) = line.strip_prefix("Listening on ") {
-                    let _ = tx.send(u.to_string());
-                    sent = true;
-                }
+                eprintln!("[server] {line}");
+                let _ = tx.send(line);
             }
         });
 
@@ -160,10 +160,33 @@ impl TestServer {
             child,
             url: String::new(),
         };
-        server.url = rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("server did not print its URL within 10s");
-        server
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut before = Vec::new();
+        loop {
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(line) => match line.strip_prefix("Listening on ") {
+                    Some(url) => {
+                        server.url = url.to_string();
+                        return server;
+                    }
+                    None => before.push(line),
+                },
+                Err(RecvTimeoutError::Timeout) => panic!(
+                    "the server did not print its URL within 10s; it wrote:\n{}",
+                    before.join("\n")
+                ),
+                // Its stderr closed: the server has exited, or is about to.
+                Err(RecvTimeoutError::Disconnected) => {
+                    let status = server
+                        .wait_for_exit(Duration::from_secs(1))
+                        .map_or_else(|| "still running".to_string(), |status| status.to_string());
+                    panic!(
+                        "the server closed its stderr ({status}) without printing its URL; it wrote:\n{}",
+                        before.join("\n")
+                    );
+                }
+            }
+        }
     }
 
     /// `host:port`, as a `Host` header names the server.
@@ -205,22 +228,47 @@ impl TestServer {
         if let Ok(Some(status)) = self.child.try_wait() {
             return status;
         }
-        #[cfg(unix)]
-        unsafe {
-            libc::kill(self.child.id() as i32, libc::SIGTERM);
-        }
-        // Sent to the server's own process group (see `spawn`).
-        #[cfg(windows)]
-        unsafe {
-            windows_sys::Win32::System::Console::GenerateConsoleCtrlEvent(
-                windows_sys::Win32::System::Console::CTRL_BREAK_EVENT,
-                self.child.id(),
-            );
-        }
-        self.wait_for_exit(Duration::from_secs(10)).unwrap_or_else(|| {
+        let stopped = match ask_to_stop(&self.child) {
+            Ok(()) => self.wait_for_exit(Duration::from_secs(10)),
+            // Nothing will stop it but a kill, so no use waiting for one.
+            Err(error) => {
+                eprintln!("couldn't ask the server to stop ({error}), so killing it: its coverage data is lost");
+                None
+            }
+        };
+        stopped.unwrap_or_else(|| {
             let _ = self.child.kill();
             self.child.wait().expect("failed to wait for rsdirstat")
         })
+    }
+}
+
+/// Send `child` SIGTERM, as a terminal's `kill` does.
+#[cfg(unix)]
+fn ask_to_stop(child: &Child) -> std::io::Result<()> {
+    let pid = libc::pid_t::try_from(child.id()).expect("a process id fits a pid_t");
+    // SAFETY: `kill` takes two integers and touches none of this process's memory. And it reaches
+    // the server, not another process that has taken its id: the caller found the child still
+    // running, and until it is waited for, even once it has exited, its id stays its own.
+    if unsafe { libc::kill(pid, libc::SIGTERM) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Send `child` Ctrl+Break, as pressing it in its console would. It goes to the child's process
+/// group, which is the child alone (see `TestServer::spawn`).
+#[cfg(windows)]
+fn ask_to_stop(child: &Child) -> std::io::Result<()> {
+    use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
+    // SAFETY: `GenerateConsoleCtrlEvent` takes two integers and touches none of this process's
+    // memory. And the group it signals is the server's alone: the caller found the child still
+    // running, and until it is waited for, even once it has exited, its id stays its own.
+    if unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, child.id()) } != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
     }
 }
 
@@ -244,24 +292,52 @@ pub fn wait_for_exit(child: &mut Child, timeout: Duration) -> Option<ExitStatus>
     }
 }
 
+/// The files of the test tree, by their paths from its root, with their sizes: 17.3 MB in all.
+/// Tests that check a total the page shows add it up from here, so the two can't disagree.
+pub const TEST_FILES: &[(&str, u64)] = &[
+    ("src/main.rs", 5_000_000),
+    ("src/lib.rs", 3_000_000),
+    ("src/nested/deep.rs", 1_000_000),
+    ("docs/readme.md", 2_000_000),
+    ("docs/guide.txt", 1_500_000),
+    ("assets/logo.png", 4_000_000),
+    ("assets/style.css", 800_000),
+];
+
+/// The total size of the test tree's files that `keep` keeps, given each one's name (not its path)
+/// and size, as a filter sees them.
+pub fn test_files_size(keep: impl Fn(&str, u64) -> bool) -> u64 {
+    TEST_FILES
+        .iter()
+        .map(|&(path, size)| (path.rsplit('/').next().unwrap(), size))
+        .filter(|&(name, size)| keep(name, size))
+        .map(|(_, size)| size)
+        .sum()
+}
+
+/// The test tree (`TEST_FILES`), in a new temporary folder.
 pub fn create_test_dir() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-
-    std::fs::create_dir(root.join("src")).unwrap();
-    std::fs::create_dir(root.join("src").join("nested")).unwrap();
-    std::fs::create_dir(root.join("docs")).unwrap();
-    std::fs::create_dir(root.join("assets")).unwrap();
-
-    std::fs::write(root.join("src").join("main.rs"), vec![0u8; 5_000_000]).unwrap();
-    std::fs::write(root.join("src").join("lib.rs"), vec![0u8; 3_000_000]).unwrap();
-    std::fs::write(root.join("src").join("nested").join("deep.rs"), vec![0u8; 1_000_000]).unwrap();
-    std::fs::write(root.join("docs").join("readme.md"), vec![0u8; 2_000_000]).unwrap();
-    std::fs::write(root.join("docs").join("guide.txt"), vec![0u8; 1_500_000]).unwrap();
-    std::fs::write(root.join("assets").join("logo.png"), vec![0u8; 4_000_000]).unwrap();
-    std::fs::write(root.join("assets").join("style.css"), vec![0u8; 800_000]).unwrap();
-
+    write_test_tree(dir.path());
     dir
+}
+
+/// The test tree in a folder named `fixture` in a new temporary folder; the folder to scan, and
+/// the guard that removes it. A scan of it shows the same root in the breadcrumb on every run,
+/// where the temporary folder's own name is random, as a screenshot needs.
+pub fn create_named_test_dir() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("fixture");
+    write_test_tree(&root);
+    (dir, root)
+}
+
+fn write_test_tree(root: &Path) {
+    for &(path, size) in TEST_FILES {
+        let path = path.split('/').fold(root.to_path_buf(), |path, part| path.join(part));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, vec![0u8; size as usize]).unwrap();
+    }
 }
 
 /// Launch `browser_name` ("chromium", "firefox" or "webkit"), with no page open.
@@ -301,12 +377,14 @@ document.addEventListener('securitypolicyviolation', e => {
 /// refuses.
 pub async fn assert_no_csp_violations(page: &playwright_rs::Page) {
     let blocked = page
-        .evaluate_value("() => window.cspViolations?.join('; ') ?? 'no recorder on the page'")
+        .evaluate::<Option<Vec<String>>>("() => window.cspViolations ?? null", ())
         .await
-        .unwrap();
+        .unwrap()
+        .expect("no CSP violation recorder on the page: open it with `new_page`");
     assert!(
         blocked.is_empty(),
-        "the page's Content-Security-Policy blocked: {blocked}"
+        "the page's Content-Security-Policy blocked: {}",
+        blocked.join("; ")
     );
 }
 
@@ -353,11 +431,12 @@ pub async fn wait_for_scan_done(page: &playwright_rs::Page) {
 /// Read it before an action that should produce a new layout, then pass it to
 /// [`wait_for_layout_after`].
 pub async fn layout_seq(page: &playwright_rs::Page) -> u64 {
-    page.evaluate_value("() => Number(document.querySelector('#treemap')?.dataset.layoutSeq ?? 0)")
-        .await
-        .unwrap()
-        .parse()
-        .unwrap()
+    page.evaluate(
+        "() => Number(document.querySelector('#treemap')?.dataset.layoutSeq ?? 0)",
+        (),
+    )
+    .await
+    .unwrap()
 }
 
 /// Wait until the page has received a layout newer than `after`, the scan is done, and that
