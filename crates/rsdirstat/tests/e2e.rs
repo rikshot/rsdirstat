@@ -844,7 +844,8 @@ fn server_refuses_requests_for_another_host() {
 }
 
 /// Another program, or another user of the machine, can connect to the port, but has no session:
-/// every path refuses it. The address the server printed gives a browser the cookie.
+/// every path refuses it. The address the server printed gives a browser the cookie, and a page that
+/// goes on to the app's page without the token in its address; neither is kept in a cache.
 #[test]
 fn server_refuses_requests_without_the_session() {
     let server = TestServer::start_picker();
@@ -861,20 +862,34 @@ fn server_refuses_requests_without_the_session() {
     }
     assert_eq!(http_status(&server, "/?token=nope", None, &[("Cookie", "")]), 403);
 
-    let page = http_response(&server, &format!("/?token={token}"), None, &[("Cookie", "")]);
-    assert!(page.starts_with("HTTP/1.1 200"), "{page}");
-    let set_cookie = page
+    let start = http_response(&server, &format!("/?token={token}"), None, &[("Cookie", "")]);
+    assert!(start.starts_with("HTTP/1.1 200"), "{start}");
+    let set_cookie = start
         .lines()
         .find(|line| line.to_ascii_lowercase().starts_with("set-cookie:"))
-        .unwrap_or_else(|| panic!("no cookie: {page}"));
+        .unwrap_or_else(|| panic!("no cookie: {start}"));
     assert!(set_cookie.contains(&server.cookie()), "{set_cookie}");
     assert!(
         set_cookie.contains("HttpOnly") && set_cookie.contains("SameSite=Strict"),
         "{set_cookie}"
     );
-    for path in ["/volumes", "/main.css"] {
+    let start = start.to_ascii_lowercase();
+    assert!(start.contains("cache-control: no-store\r\n"), "{start}");
+    assert!(start.contains("referrer-policy: no-referrer\r\n"), "{start}");
+    assert!(
+        start.contains("<meta http-equiv=refresh content=\"0;url=/\">"),
+        "{start}"
+    );
+    assert!(!start.contains("wasm"), "not the app's page: {start}");
+    // The token buys the cookie and nothing else, whatever path it comes with.
+    let volumes = http_response(&server, &format!("/volumes?token={token}"), None, &[("Cookie", "")]);
+    assert!(volumes.contains("http-equiv=refresh"), "{volumes}");
+
+    for path in ["/volumes", "/main.css", "/"] {
         assert_eq!(http_status(&server, path, None, &[]), 200, "{path} with the cookie");
     }
+    let page = http_response(&server, "/", None, &[]).to_ascii_lowercase();
+    assert!(page.contains("cache-control: no-store\r\n"), "{page}");
 }
 
 /// The API endpoints are only for the app's own page. A page on another site can make a browser
@@ -972,4 +987,43 @@ async fn e2e_tabs_have_independent_views() {
     })
     .await;
     let _ = browser.close().await;
+}
+
+/// The page opens the way rsdirstat opens it: from a file that redirects the browser to the address
+/// (see `open_browser`), a navigation from another site. The address's token gets the session's
+/// cookie, and the browser ends up on the page, without the token in its address.
+#[tokio::test]
+async fn e2e_opens_from_the_redirecting_file() {
+    let dir = create_test_dir();
+    for browser_name in ["chromium", "firefox", "webkit"] {
+        // A server for each: one exits a few seconds after the last browser's tab closes, and the
+        // next browser can take longer than that to start.
+        let server = TestServer::start(dir.path());
+        let mut file = tempfile::Builder::new().suffix(".html").tempfile().unwrap();
+        write!(
+            file,
+            "<!doctype html><meta charset=utf-8><meta http-equiv=refresh content=\"0;url={url}\">\
+             <title>rsdirstat</title><a href=\"{url}\">Open rsdirstat</a>",
+            url = server.url
+        )
+        .unwrap();
+        // `file:///C:/…` on Windows.
+        let path = file.path().to_string_lossy().replace('\\', "/");
+        let opener = format!("file://{}{path}", if path.starts_with('/') { "" } else { "/" });
+
+        let (_pw, browser) = common::launch(browser_name).await;
+        let page = common::new_page(&browser, 1280, 720).await;
+        let label = common::trace_label(browser_name, "opens_from_the_redirecting_file");
+        common::with_trace_unit(&page, &label, async {
+            page.goto(&opener, None).await.unwrap();
+            wait_for_scan_done(&page).await;
+            assert_eq!(page.url(), format!("http://{}/", server.authority()), "{browser_name}");
+            common::assert_no_csp_violations(&page).await;
+            // Nor in the tab's history: each refresh replaced the page it left.
+            page.go_back(None).await.unwrap();
+            assert!(!page.url().contains("token="), "{browser_name}: {}", page.url());
+        })
+        .await;
+        let _ = browser.close().await;
+    }
 }

@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use clap::Parser;
@@ -682,14 +682,19 @@ async fn static_handler(uri: Uri) -> Response {
     };
     match Assets::get(path) {
         Some(content) => {
-            let policy = path
-                .ends_with(".html")
-                .then(|| HeaderValue::try_from(page_policy(&String::from_utf8_lossy(&content.data))));
+            let page = path.ends_with(".html");
+            let policy = page.then(|| HeaderValue::try_from(page_policy(&String::from_utf8_lossy(&content.data))));
             // Content-type is baked in at compile time by rust-embed's `mime-guess` feature.
             let mime = content.metadata.mimetype().to_owned();
             let mut response = ([(header::CONTENT_TYPE, mime)], content.data).into_response();
+            let headers = response.headers_mut();
             if let Some(Ok(policy)) = policy {
-                response.headers_mut().insert(header::CONTENT_SECURITY_POLICY, policy);
+                headers.insert(header::CONTENT_SECURITY_POLICY, policy);
+            }
+            // Never kept by the browser: a page belongs to this run of the server, whose session
+            // ends with it.
+            if page {
+                headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             }
             response
         }
@@ -788,19 +793,17 @@ async fn ws_handler(
         .on_upgrade(move |socket| handle_ws(socket, state))
 }
 
-/// Refuse a request without the session (see `Session`): its cookie, or its token in the address,
-/// which starts it in a browser and so gets the cookie. No path is served without, the page's bundle
-/// neither.
+/// Refuse a request without the session's cookie (see `Session`). No path is served without, the
+/// page's bundle neither. A GET with the session's token in its address is how a browser gets the
+/// cookie (`start_session`).
 async fn require_session(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
     let session = &state.session;
-    if session.in_query(request.uri()) {
-        let mut response = next.run(request).await;
-        response.headers_mut().insert(header::SET_COOKIE, session.set_cookie());
-        return response;
+    if request.method() == Method::GET && session.in_query(request.uri()) {
+        return start_session(session);
     }
     if !session.admits(request.headers()) {
         return (
@@ -810,6 +813,41 @@ async fn require_session(
             .into_response();
     }
     next.run(request).await
+}
+
+/// The answer to the address with the token: the session's cookie, and a page that goes straight
+/// on to the app's own, `/`. So the token doesn't stay in the address bar, where it's seen, and
+/// copied with the address, nor in the tab's history, where a refresh's page takes the place of the
+/// one it left. Not stored, so no cache keeps it either.
+///
+/// Not an HTTP redirect, which the browser counts as part of the navigation that led to it.
+/// rsdirstat opens the address from a file (`open_browser`), another site, and a `SameSite=Strict`
+/// cookie isn't sent on a navigation from another site, redirected or not: the page would be
+/// refused. The refresh is a navigation of its own, from this server's page, and the cookie goes
+/// with it.
+fn start_session(session: &Session) -> Response {
+    const PAGE: &str = "<!doctype html><meta charset=utf-8><meta http-equiv=refresh content=\"0;url=/\">\
+                        <title>rsdirstat</title><a href=\"/\">Open rsdirstat</a>";
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            ),
+            (header::SET_COOKIE, session.set_cookie()),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            // Nor sent on in the `Referer` of the page it goes to.
+            (header::REFERRER_POLICY, HeaderValue::from_static("no-referrer")),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(
+                    "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+                ),
+            ),
+        ],
+        PAGE,
+    )
+        .into_response()
 }
 
 /// Refuse an API request from another site's page, which could otherwise drive the server from the
