@@ -142,6 +142,22 @@ impl ScanPhase {
             Self::AwaitingStart { root } | Self::Running { root, .. } | Self::Done { root, .. } => Some(root),
         }
     }
+
+    /// Whether the page's Start button may start a scan (`start_scan`): only the one it waits for.
+    fn awaits_start(&self) -> bool {
+        matches!(self, Self::AwaitingStart { .. })
+    }
+
+    /// Whether a tab's Rescan may start a scan: only once one is done, of the same root.
+    fn can_rescan(&self) -> bool {
+        matches!(self, Self::Done { .. })
+    }
+
+    /// Whether a tab may start a scan of another path: from the picker, or once a scan is done, so
+    /// never while one runs, nor in place of the one that waits for Start.
+    fn can_scan_path(&self) -> bool {
+        matches!(self, Self::AwaitingPath | Self::Done { .. })
+    }
 }
 
 struct ScanState {
@@ -367,7 +383,7 @@ async fn run_server(args: Args) -> Result<()> {
     let stop = StopSignals::listen()?;
     // Once there is a server to show it: a port that can't be had fails the start before any scan.
     if !wait {
-        start_scan(&state, None, |phase| matches!(phase, ScanPhase::AwaitingStart { .. }));
+        start_scan(&state, None, ScanPhase::awaits_start);
     }
     let url = state.session.url();
     eprintln!("Listening on {url}");
@@ -568,17 +584,17 @@ async fn shutdown_signal(state: Arc<AppState>, mut stop: StopSignals) {
 }
 
 /// Start scanning, from `root` if given or else the current root, if `allowed` accepts the current
-/// phase. The check and the move to `Running` happen under one lock, so two requests can't both
-/// start a scan.
-fn start_scan(state: &Arc<AppState>, root: Option<PathBuf>, allowed: impl FnOnce(&ScanPhase) -> bool) {
+/// phase; whether it did. The check and the move to `Running` happen under one lock, so two requests
+/// can't both start a scan. A request refused returns before anything is spawned.
+fn start_scan(state: &Arc<AppState>, root: Option<PathBuf>, allowed: impl FnOnce(&ScanPhase) -> bool) -> bool {
     let cancel = Arc::new(AtomicBool::new(false));
     let path = {
         let mut phase = state.scan.phase.lock();
         if !allowed(&phase) {
-            return;
+            return false;
         }
         let Some(root) = root.or_else(|| phase.root().cloned()) else {
-            return;
+            return false;
         };
         *phase = ScanPhase::Running {
             root: root.clone(),
@@ -600,6 +616,7 @@ fn start_scan(state: &Arc<AppState>, root: Option<PathBuf>, allowed: impl FnOnce
             eprintln!("Scan error: {e:#}");
         }
     });
+    true
 }
 
 /// Apply one scan's events to the shared tree until it ends, then end its phase: `Done` at
@@ -794,7 +811,7 @@ fn inline_scripts(html: &str) -> Vec<&str> {
 /// Start the scan the server waits for (`--wait`), at the page's Start button. Only by a POST: a GET
 /// is what a link, an image or a prefetch asks for, which nothing should start a scan by.
 async fn start_handler(axum::extract::State(state): axum::extract::State<Arc<AppState>>) -> &'static str {
-    start_scan(&state, None, |phase| matches!(phase, ScanPhase::AwaitingStart { .. }));
+    start_scan(&state, None, ScanPhase::awaits_start);
     "ok"
 }
 
@@ -1160,15 +1177,12 @@ fn handle_client_message(state: &Arc<AppState>, view: &mut ViewConfig, data: &[u
             false
         }
         ClientMessage::Rescan => {
-            start_scan(state, None, |phase| matches!(phase, ScanPhase::Done { .. }));
+            start_scan(state, None, ScanPhase::can_rescan);
             false
         }
         ClientMessage::ScanPath { path } => {
-            // Only from the picker, or once the current scan is done (never mid-scan). A path that
-            // can't be scanned sends the page back to the picker (see `relay_scan`).
-            start_scan(state, Some(path.into()), |phase| {
-                matches!(phase, ScanPhase::AwaitingPath | ScanPhase::Done { .. })
-            });
+            // A path that can't be scanned sends the page back to the picker (see `relay_scan`).
+            start_scan(state, Some(path.into()), ScanPhase::can_scan_path);
             false
         }
     }
@@ -1438,6 +1452,87 @@ mod tests {
             cancel.load(Ordering::Relaxed),
             "the stuck scanner stops if it ever gets going"
         );
+    }
+
+    /// Which phases each way of starting a scan starts one from: the Start button only the scan that
+    /// waits for it, Rescan only a finished scan, a new path the picker or a finished scan. None
+    /// starts one while a scan runs.
+    #[test]
+    fn scans_start_only_from_the_phases_their_requests_allow() {
+        let root = PathBuf::from("/root");
+        let phases = [
+            ScanPhase::AwaitingPath,
+            ScanPhase::AwaitingStart { root: root.clone() },
+            ScanPhase::Running {
+                root: root.clone(),
+                cancel: Arc::default(),
+                started: Instant::now(),
+            },
+            ScanPhase::Done {
+                root,
+                took: Duration::ZERO,
+            },
+        ];
+        let allowed = |rule: fn(&ScanPhase) -> bool| phases.iter().map(rule).collect::<Vec<_>>();
+        // Waiting for a path, waiting for Start, running, done.
+        assert_eq!(allowed(ScanPhase::awaits_start), [false, true, false, false]);
+        assert_eq!(allowed(ScanPhase::can_rescan), [false, false, false, true]);
+        assert_eq!(allowed(ScanPhase::can_scan_path), [true, false, false, true]);
+    }
+
+    /// While a scan runs, a tab's Rescan or new path, or the Start button, leaves it running and
+    /// starts nothing. A refused request returns before it spawns anything: this test has no runtime
+    /// to spawn on, and would panic.
+    #[test]
+    fn requests_to_scan_are_refused_while_a_scan_runs() {
+        let (state, cancel) = running("/root", Instant::now());
+        let state = Arc::new(state);
+        let mut view = ViewConfig::default();
+        for message in [ClientMessage::Rescan, ClientMessage::ScanPath { path: "/other".into() }] {
+            assert!(!handle_client_message(&state, &mut view, &message.encode()));
+        }
+        assert!(!start_scan(&state, None, ScanPhase::awaits_start));
+        let ScanPhase::Running {
+            root, cancel: running, ..
+        } = &*state.scan.phase.lock()
+        else {
+            panic!("the scan should still be running");
+        };
+        assert_eq!(root, &PathBuf::from("/root"));
+        assert!(Arc::ptr_eq(running, &cancel), "the same scan");
+        assert!(!cancel.load(Ordering::Relaxed), "not cancelled");
+    }
+
+    /// Two requests to start the scan that waits for Start, at the same moment (two tabs' buttons,
+    /// say): only one starts it, since the phase is checked and moved under one lock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_one_of_two_simultaneous_starts_starts_a_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let waiting = ScanPhase::AwaitingStart {
+            root: dir.path().to_path_buf(),
+        };
+        let state = Arc::new(AppState::new(waiting, ScanOptions::default(), session()));
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let requests = [(); 2].map(|()| {
+            let (state, barrier) = (Arc::clone(&state), Arc::clone(&barrier));
+            tokio::task::spawn_blocking(move || {
+                barrier.wait();
+                start_scan(&state, None, ScanPhase::awaits_start)
+            })
+        });
+        let mut started = 0;
+        for request in requests {
+            started += usize::from(request.await.unwrap());
+        }
+        assert_eq!(started, 1);
+
+        // The scan of an empty folder ends at once; it reads the folder before the test removes it.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while matches!(*state.scan.phase.lock(), ScanPhase::Running { .. }) {
+            assert!(Instant::now() < deadline, "the scan should end");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(matches!(*state.scan.phase.lock(), ScanPhase::Done { .. }));
     }
 
     /// Shutdown doesn't wait for ever on a request stuck in a syscall.
