@@ -36,11 +36,19 @@ impl TreemapApp {
         self.clear_hover()?;
         // Only arm the zoom animation once the scan is done. Mid-scan the server streams progress
         // layouts on the same channel, and any of them would otherwise consume this one-shot
-        // snapshot and animate against the wrong (non-navigation) target.
-        if self.view.scan_done {
+        // snapshot and animate against the wrong (non-navigation) target. Nor for a reader who
+        // has asked for less motion: for them the new view replaces the old at once.
+        if self.view.scan_done && !self.prefers_reduced_motion()? {
             self.view.pending_old_rects = Some(self.view.rects.clone());
         }
         self.send_message(message)
+    }
+
+    /// Whether the system is set to reduce motion, as some readers need it to. Asked at each
+    /// navigation, so a change of the setting applies to the next zoom.
+    fn prefers_reduced_motion(&self) -> Result<bool, JsValue> {
+        let query = self.window.match_media("(prefers-reduced-motion: reduce)")?;
+        Ok(query.is_some_and(|list| list.matches()))
     }
 
     pub(super) fn recompute_hover(&mut self) -> Result<(), JsValue> {
