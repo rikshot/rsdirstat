@@ -103,11 +103,11 @@ fn u16_at(bytes: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([bytes[at], bytes[at + 1]])
 }
 
-pub fn u32_at(bytes: &[u8], at: usize) -> u32 {
+fn u32_at(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
 }
 
-pub fn u64_at(bytes: &[u8], at: usize) -> u64 {
+fn u64_at(bytes: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
 }
 
@@ -138,6 +138,16 @@ fn in_use(record: &[u8]) -> bool {
 /// A record not in use holds nothing to miss, however it was read.
 pub fn is_torn(record: &[u8]) -> bool {
     fixup_array(record).is_some_and(|(fixups, fixup_count)| in_use(record) && torn(record, fixups, fixup_count))
+}
+
+/// How many of the records of `size` bytes in `read`, a read of the MFT whose first record is number
+/// `first`, are torn (`is_torn`), of those below `count`, the number the MFT's valid data holds. A
+/// read can run on past them, to its cluster's end, where nothing is a file the scan could miss.
+pub fn torn_records(read: &[u8], first: usize, size: usize, count: usize) -> usize {
+    read.chunks_exact(size)
+        .take(count.saturating_sub(first))
+        .filter(|record| is_torn(record))
+        .count()
 }
 
 /// `is_torn`, for a record whose fixup array has been found.
@@ -675,6 +685,22 @@ mod tests {
         freed[RECORD_SIZE - 1] ^= 0xFF;
         assert!(!is_torn(&freed), "nothing in it to miss");
         assert_eq!(parse_record(&mut freed), None);
+    }
+
+    #[test]
+    fn torn_records_count_only_within_the_valid_data() {
+        let good = Builder::file(1).build();
+        let tear = |mut record: Vec<u8>| {
+            record[RECORD_SIZE - 1] ^= 0xFF;
+            record
+        };
+        let torn = tear(Builder::file(1).build());
+        let torn_free = tear(Builder::unused().build());
+        // Records 10 to 14: torn are 11 and 14, and 12, which isn't in use.
+        let read = [&good[..], &torn, &torn_free, &good, &torn].concat();
+        assert_eq!(torn_records(&read, 10, RECORD_SIZE, 15), 2);
+        assert_eq!(torn_records(&read, 10, RECORD_SIZE, 14), 1, "14 is past the valid data");
+        assert_eq!(torn_records(&read, 10, RECORD_SIZE, 5), 0);
     }
 
     /// A fixup array must cover every stride: one that leaves some out would let a stride written
