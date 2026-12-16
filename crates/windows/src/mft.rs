@@ -89,9 +89,12 @@ impl Volume {
         // brings it up to date, so files made or deleted just before the scan are seen as they are.
         // A volume that can't be written is read as it is.
         if writable {
+            // SAFETY: `device` is open, so its handle is valid for the call.
             unsafe { FlushFileBuffers(device.as_raw_handle()) };
         }
-        let mut data: NTFS_VOLUME_DATA_BUFFER = unsafe { std::mem::zeroed() };
+        let mut data = NTFS_VOLUME_DATA_BUFFER::default();
+        // SAFETY: the slice covers exactly `data`'s bytes, borrowed mutably while it lives; any
+        // bytes are a valid NTFS_VOLUME_DATA_BUFFER, which is integers only.
         let data_bytes = unsafe {
             std::slice::from_raw_parts_mut(&mut data as *mut _ as *mut u8, size_of::<NTFS_VOLUME_DATA_BUFFER>())
         };
@@ -160,6 +163,8 @@ impl Volume {
 /// whether it has a drive letter or is mounted in a folder.
 fn volume_path(handle: &OwnedHandle) -> Result<String> {
     let mut buffer = vec![0u16; 32 * 1024];
+    // SAFETY: `handle` is open, borrowed for the call, and `buffer` is valid for writes of the
+    // length in u16s passed with it, which the call stays within.
     let length = unsafe {
         GetFinalPathNameByHandleW(
             handle.as_raw_handle(),
@@ -271,6 +276,9 @@ fn read_records(
 
 fn ioctl(file: &File, code: u32, input: &[u8], output: &mut [u8]) -> Result<()> {
     let mut returned = 0u32;
+    // SAFETY: `file` is open; `input` is valid for reads and `output` for writes of the lengths
+    // passed with them; `returned` is valid for writes; and without an OVERLAPPED the call is
+    // synchronous, so nothing is written once it has returned.
     let ok = unsafe {
         DeviceIoControl(
             file.as_raw_handle(),

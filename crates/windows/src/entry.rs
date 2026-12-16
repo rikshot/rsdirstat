@@ -1,16 +1,14 @@
 //! What a scan counts of an entry, from what a folder listing, or the MFT record behind it, says of
 //! it: the rules both ways of scanning share.
 
-use std::ffi::c_void;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
 
-use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_DESCRIPTOR,
-    FILE_ID_DESCRIPTOR_0, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FileAttributeTagInfo, FileIdType, GetFileInformationByHandleEx, OpenFileById,
+    FILE_ATTRIBUTE_TAG_INFO, FILE_READ_ATTRIBUTES, FileAttributeTagInfo, GetFileInformationByHandleEx,
 };
+
+use crate::open_by_id;
 
 // Reparse tags for cloud placeholders created by the Cloud Files API (OneDrive, and other providers
 // built on it). They share the base 0x9000001A; a provider index occupies the CLOUD_MASK (0xF000)
@@ -126,32 +124,16 @@ pub fn may_be_ea_size(listed_tag: u32) -> bool {
 /// opened by id, since Windows can't open every name (Linux allows `:` in them), and as itself rather
 /// than what it points to, only to read its attributes, so a cloud file isn't downloaded.
 pub fn reparse_tag_by_id(volume: &OwnedHandle, file_id: i64) -> Option<u32> {
-    let id = FILE_ID_DESCRIPTOR {
-        dwSize: std::mem::size_of::<FILE_ID_DESCRIPTOR>() as u32,
-        Type: FileIdType,
-        Anonymous: FILE_ID_DESCRIPTOR_0 { FileId: file_id },
-    };
-    let handle = unsafe {
-        OpenFileById(
-            volume.as_raw_handle(),
-            &id,
-            FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            std::ptr::null(),
-            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return None;
-    }
-    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-    let mut info: FILE_ATTRIBUTE_TAG_INFO = unsafe { std::mem::zeroed() };
+    let handle = open_by_id(volume, file_id, FILE_READ_ATTRIBUTES).ok()?;
+    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+    // SAFETY: `handle` is open for the call, and `info` is the FILE_ATTRIBUTE_TAG_INFO that
+    // FileAttributeTagInfo fills, valid for writes of the size passed.
     let ok = unsafe {
         GetFileInformationByHandleEx(
             handle.as_raw_handle(),
             FileAttributeTagInfo,
-            &mut info as *mut _ as *mut c_void,
-            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+            (&raw mut info).cast(),
+            size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
         )
     };
     (ok != 0).then_some(info.ReparseTag)

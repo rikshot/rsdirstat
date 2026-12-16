@@ -1,19 +1,18 @@
-use std::ffi::c_void;
 use std::hash::Hasher;
 use std::num::NonZeroUsize;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use crate::entry::{Entry, EntryKind, filetime_to_unix, may_be_ea_size, reparse_tag_by_id};
-use crate::{from_wide, mft, ntfs, wide};
+use crate::{from_wide, mft, ntfs, owned_handle, wide};
 use anyhow::{Context, Result};
 use rsdirstat_core::scan::{
     DirJob, DirSink, Mft, ScanEvent, ScanOptions, Started, cpu_count, node_id, plain_path, run_scan,
 };
-use windows_sys::Win32::Foundation::{ERROR_NO_MORE_FILES, GetLastError, INVALID_HANDLE_VALUE, MAX_PATH};
+use windows_sys::Win32::Foundation::{ERROR_NO_MORE_FILES, MAX_PATH};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -23,8 +22,12 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 /// Open the directory at `path`, a NUL-terminated UTF-16 path.
 fn open_dir(path: &[u16]) -> std::io::Result<OwnedHandle> {
-    let handle = unsafe {
-        CreateFileW(
+    assert_eq!(path.last(), Some(&0), "a NUL-terminated path");
+    // SAFETY: `path` is NUL-terminated UTF-16 (asserted), alive for the call; null security
+    // attributes and template file are allowed. `owned_handle` gets what CreateFileW returned,
+    // straight away.
+    unsafe {
+        owned_handle(CreateFileW(
             path.as_ptr(),
             FILE_LIST_DIRECTORY,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -32,12 +35,8 @@ fn open_dir(path: &[u16]) -> std::io::Result<OwnedHandle> {
             OPEN_EXISTING,
             FILE_FLAG_BACKUP_SEMANTICS,
             std::ptr::null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(std::io::Error::last_os_error());
+        ))
     }
-    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
 /// Whether the 64-bit file ids that directory listings carry identify the files on `handle`'s
@@ -46,6 +45,9 @@ fn open_dir(path: &[u16]) -> std::io::Result<OwnedHandle> {
 /// deduplicating hardlinks, or telling folders apart, by them would hide one.
 fn has_unique_file_ids(handle: &OwnedHandle) -> bool {
     let mut filesystem = [0u16; MAX_PATH as usize + 1];
+    // SAFETY: `handle` is open, borrowed for the call; `filesystem` is valid for writes of the
+    // length in u16s passed with it, which the call stays within; the outputs not wanted are null,
+    // with a length of 0 for the volume name's, which it allows.
     let ok = unsafe {
         GetVolumeInformationByHandleW(
             handle.as_raw_handle(),
@@ -87,7 +89,8 @@ fn folder_id(volume: u32, file_id: u64, unique_file_ids: bool, path: &[u16]) -> 
 }
 
 fn get_volume_and_id(handle: &OwnedHandle) -> Option<(u32, u64)> {
-    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `handle` is open, borrowed for the call, and `info` is valid for writes.
     if unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &mut info) } == 0 {
         return None;
     }
@@ -224,21 +227,23 @@ fn read_dir(
     // Each entry's name as listed, reused from one entry to the next.
     let mut name_units: Vec<u16> = Vec::new();
     loop {
+        // SAFETY: the handle is open for the call, and `buffer` is valid for writes of the length
+        // passed (no more than its own), within which the call writes whole entries.
         let ok = unsafe {
             GetFileInformationByHandleEx(
                 dir.handle.handle.as_raw_handle(),
                 FileIdBothDirectoryInfo,
-                buffer.as_mut_ptr() as *mut c_void,
-                buffer.len() as u32,
+                buffer.as_mut_ptr().cast(),
+                u32::try_from(buffer.len()).unwrap_or(u32::MAX),
             )
         };
 
         if ok == 0 {
             // ERROR_NO_MORE_FILES is the normal end of the directory, and ERROR_FILE_NOT_FOUND (gone,
             // to `list_failed`) that of an empty one without `.` and `..` (a FAT root).
-            match unsafe { GetLastError() } {
-                ERROR_NO_MORE_FILES => {}
-                code => sink.list_failed(&std::io::Error::from_raw_os_error(code as i32), "listing it"),
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(ERROR_NO_MORE_FILES as i32) {
+                sink.list_failed(&error, "listing it");
             }
             break;
         }
@@ -253,6 +258,8 @@ fn read_dir(
             // fields, so forming a `&` reference to it is UB even though entries are in practice
             // 8-aligned. Copy the (Copy) header out by value; the variable-length name is read
             // separately below from the still-in-buffer bytes.
+            // SAFETY: the check above keeps the bytes read within `buffer`; `read_unaligned` needs
+            // no alignment; and the struct is integers only, which any bytes are a valid value of.
             let info = unsafe { std::ptr::read_unaligned(buffer.as_ptr().add(offset) as *const FILE_ID_BOTH_DIR_INFO) };
 
             // The variable-length filename, decoded from its bytes: a `&[u16]` over them would
