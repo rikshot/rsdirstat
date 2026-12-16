@@ -148,7 +148,7 @@ The treemap and the CLI count every file once, at its size (its length, as `ls -
 - Folders you have no permission to read are left out quietly. A folder that can't be read in full
   for any other reason is reported in the terminal, and so is one that stops answering for 30
   seconds (a dead network mount, say), which ends the scan. Either way the scan is marked
-  incomplete, in the status bar and by the CLI.
+  incomplete, in the status bar and by the CLI, which then exits with status 1, as `du` does.
 
 ## Building
 
