@@ -1,12 +1,23 @@
 name: Benchmarks
 
-# Counts the instructions that the server's own work takes (crates/bench) on a pull request and on
-# what it would merge into, and fails if any of it takes noticeably more. Instructions rather than
-# time, as the same code's time on GitHub's runners varies far more than a change worth catching.
+# Counts the instructions that the server's own work takes (crates/bench) before and after a change,
+# and fails if any of it takes noticeably more: a pull request against what it would merge into, and a
+# push to main, which can't be stopped by then but is worth knowing about, against main before it.
+# Instructions rather than time, as the same code's time on GitHub's runners varies far more than a
+# change worth catching.
 #
 # A failure is something to look at, not necessarily a mistake: a feature may be worth what it costs.
 # So this isn't one of the checks `main`'s ruleset requires.
 on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/bench/**"
+      - "crates/core/**"
+      - "crates/protocol/**"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - ".github/workflows/bench.yml"
   pull_request:
     paths:
       - "crates/bench/**"
@@ -19,8 +30,10 @@ on:
 permissions:
   contents: read
 
+# A pull request's newer commits take over from the older, but every push to main is counted: each is
+# compared only with the one before it.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -30,12 +43,14 @@ jobs:
   instructions:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      # What to compare with: main before the push, all of its commits together, or the first parent
+      # of the merge of the pull request that is checked out, its base as it is now.
+      BASE: ${{ github.event_name == 'push' && github.event.before || 'HEAD^1' }}
     steps:
-      # The pull request merged into its base, and that merge's parents, the first of which is the
-      # base as it is now.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 2
+          fetch-depth: 0
       - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           components: clippy
@@ -46,24 +61,24 @@ jobs:
           version=$(locked < Cargo.lock)
           test -n "$version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "base=$(git show HEAD^1:Cargo.lock | locked)" >> "$GITHUB_OUTPUT"
+          echo "base=$(git show "$BASE:Cargo.lock" | locked)" >> "$GITHUB_OUTPUT"
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: gungraun-runner@${{ steps.gungraun.outputs.version }}
       - run: sudo apt-get update -qq && sudo apt-get install -yqq --no-install-recommends valgrind libc6-dbg
       # No other job builds the benchmarks, which a feature keeps out of the rest of the workspace.
       - run: cargo clippy --locked -p rsdirstat-bench --features callgrind --all-targets --no-deps -- -D warnings
-      # With the base's own benchmarks, as they go with its code: one that the pull request adds or
-      # renames has nothing to be compared with. Nor does any when it updates Gungraun.
+      # With the base's own benchmarks, as they go with its code: one that the change adds or renames
+      # has nothing to be compared with. Nor does any when it updates Gungraun.
       - name: Count on the base
         if: steps.gungraun.outputs.base == steps.gungraun.outputs.version
         run: |
           head=$(git rev-parse HEAD)
-          git checkout --quiet HEAD^1
+          git checkout --quiet "$BASE"
           cargo bench --locked -p rsdirstat-bench --features callgrind --bench instructions -- --save-baseline=base
           git checkout --quiet "$head"
           echo "BASELINE=--baseline=base" >> "$GITHUB_ENV"
-      - name: Count on the pull request
+      - name: Count on the change
         env:
           GUNGRAUN_COLOR: never
         run: |
