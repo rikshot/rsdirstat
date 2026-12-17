@@ -137,6 +137,9 @@ jobs:
         uses: "taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c"
         with:
           "tool": "trunk@0.22.2"
+      - name: "Install wasm-bindgen (ARM Linux)"
+        if: "runner.os == 'Linux' && runner.arch == 'ARM64'"
+        run: "cargo install --locked \"wasm-bindgen-cli@$(sed -n '/^name = \"wasm-bindgen\"$/{n;s/^version = \"\\(.*\\)\"$/\\1/p;}' Cargo.lock)\""
       - name: "Build embedded frontend bundle"
         run: "trunk build --release"
       - name: Install dist

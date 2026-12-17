@@ -12,5 +12,12 @@
     # on whichever trunk is newest when the tag is pushed. Keep the version in step with
     # ci.yml, publish.yml and visual-baselines.yml.
     tool: trunk@0.22.2
+# trunk downloads the prebuilt wasm-bindgen of the version in Cargo.lock, and on ARM Linux picks the
+# one linked with glibc, which needs a newer glibc than this runner has: dist builds on Ubuntu 22.04
+# so that the binaries run on systems as old. Built here, it needs only what is here, and trunk uses
+# the one it finds installed when the version matches.
+- name: Install wasm-bindgen (ARM Linux)
+  if: runner.os == 'Linux' && runner.arch == 'ARM64'
+  run: cargo install --locked "wasm-bindgen-cli@$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p;}' Cargo.lock)"
 - name: Build embedded frontend bundle
   run: trunk build --release
