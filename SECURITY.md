@@ -21,5 +21,7 @@ action opening anything other than the item that was clicked.
 
 ## Supported versions
 
-Fixes go into the latest release. Each fix is published with a GitHub security advisory, crediting
-the reporter unless they'd rather not be named.
+Fixes go into the latest release, and are listed under Security in the
+[changelog](https://github.com/rikshot/rsdirstat/blob/main/CHANGELOG.md). A serious one is also
+published with a GitHub security advisory. Either credits the reporter, unless they'd rather not be
+named.
