@@ -206,6 +206,12 @@ change, run the **Update visual baselines** workflow on that branch
 (`gh workflow run visual-baselines.yml --ref <branch>`), then run
 `scripts/download-visual-baselines.sh` to put its results in place for review and commit.
 
+Pull requests that touch the tree, the layout or the protocol also run the benchmarks in
+`crates/bench`, which count the instructions these take with
+[Gungraun](https://github.com/gungraun/gungraun) and fail if one takes over 5% more than before.
+That's a reason to look, not a rule: the check isn't required. They need Valgrind, so Linux:
+`cargo bench -p rsdirstat-bench --features callgrind`. `scripts/bench.sh` times whole scans.
+
 ## Project Structure
 
 ```
@@ -217,6 +223,7 @@ crates/
   macos/      macOS scanner
   linux/      Linux scanner
   windows/    Windows scanner
+  bench/      Benchmarks of core and protocol, counted in instructions (unpublished)
 ```
 
 ## License

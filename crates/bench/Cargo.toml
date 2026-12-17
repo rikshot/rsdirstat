@@ -1,0 +1,28 @@
+[package]
+name = "rsdirstat-bench"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Benchmarks of what rsdirstat computes, in instructions rather than time"
+
+[lints]
+workspace = true
+
+[features]
+# Builds the benchmarks. Off by default, so nothing but the job that runs them compiles Gungraun.
+callgrind = ["dep:gungraun"]
+
+[dependencies]
+rsdirstat-core.workspace = true
+rsdirstat-protocol.workspace = true
+# Runs each benchmark once under Valgrind's Callgrind, which counts the instructions it takes: the
+# same from run to run, where its time on a shared CI runner isn't. `gungraun-runner` must be
+# installed at the same version.
+gungraun = { version = "0.20.1", optional = true }
+
+[[bench]]
+name = "instructions"
+harness = false
+required-features = ["callgrind"]
