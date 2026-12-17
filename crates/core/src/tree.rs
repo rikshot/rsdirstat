@@ -162,6 +162,8 @@ pub struct FileMatcher<'a> {
 impl FileMatcher<'_> {
     /// The cheap checks first: the name's case-insensitive search is most of the cost.
     pub fn matches(&self, name: &str, size: u64) -> bool {
+        // CANARY: a needless copy of every name.
+        std::hint::black_box(name.to_lowercase());
         let filter = self.filter;
         size >= filter.min_size
             && (filter.extensions.is_empty()
