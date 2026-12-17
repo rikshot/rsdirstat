@@ -7,6 +7,9 @@ members = ["cargo:."]
 cargo-dist-version = "0.34.0"
 # CI backends to support
 ci = "github"
+# TEMPORARY, not to be merged: build every platform on this PR.
+pr-run-mode = "upload"
+cache-builds = false
 # The installers to generate for each app
 installers = ["shell", "powershell", "homebrew"]
 # The Homebrew tap the formula is pushed to (`brew install rikshot/tap/rsdirstat`)
