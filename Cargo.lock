@@ -1499,7 +1499,7 @@ dependencies = [
 
 [[package]]
 name = "rsdirstat"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1527,7 +1527,7 @@ dependencies = [
 
 [[package]]
 name = "rsdirstat-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dashmap",
  "libc",
@@ -1537,7 +1537,7 @@ dependencies = [
 
 [[package]]
 name = "rsdirstat-linux"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -1546,7 +1546,7 @@ dependencies = [
 
 [[package]]
 name = "rsdirstat-macos"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -1555,7 +1555,7 @@ dependencies = [
 
 [[package]]
 name = "rsdirstat-protocol"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "miniz_oxide 0.9.1",
  "postcard",
@@ -1564,7 +1564,7 @@ dependencies = [
 
 [[package]]
 name = "rsdirstat-wasm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "js-sys",
  "rsdirstat-protocol",
@@ -1575,7 +1575,7 @@ dependencies = [
 
 [[package]]
 name = "rsdirstat-windows"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "rsdirstat-core",
