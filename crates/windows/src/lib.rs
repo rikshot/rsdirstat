@@ -5,14 +5,20 @@
 use std::ffi::OsStr;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::{AsRawHandle, HandleOrInvalid, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, HandleOrInvalid, OwnedHandle};
 
-use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+use windows_sys::Wdk::Storage::FileSystem::{
+    FILE_DIRECTORY_FILE, FILE_INTERNAL_INFORMATION, FILE_OPEN, FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_REPARSE_POINT,
+    FILE_SYNCHRONOUS_IO_NONALERT, FileInternalInformation, NtCreateFile, NtQueryInformationFile,
+};
+use windows_sys::Win32::Foundation::{HANDLE, NTSTATUS, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, UNICODE_STRING};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdType, OpenFileById,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{GetErrorMode, SEM_FAILCRITICALERRORS, SetErrorMode};
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Threading::{
     GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
 };
@@ -127,4 +133,85 @@ fn open_by_id(volume: &OwnedHandle, file_id: i64, access: u32) -> io::Result<Own
             FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
         ))
     }
+}
+
+/// `status`, an NTSTATUS a call failed with, as the Win32 error it stands for, which `io::Error`
+/// sorts into its kinds: STATUS_OBJECT_NAME_NOT_FOUND is ERROR_FILE_NOT_FOUND, and so on.
+fn nt_error(status: NTSTATUS) -> io::Error {
+    // SAFETY: a pure lookup from one error code to another.
+    io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32)
+}
+
+/// Open the folder named `name` in the folder `parent` is open on, for `access`: by that name,
+/// relative to `parent`, as itself even if it is a reparse point, and only if it is a folder.
+///
+/// Cheaper than opening it by its id (`open_by_id`), and about what opening it by its path costs.
+/// File system filters, Windows' own FileInfo among them, ask for the name of what is opened, and an
+/// open by id carries none: Windows has NTFS build the path from the folders above it, every time.
+/// On a C: drive that made a walk take about a fifth more kernel time than opening by path did.
+fn open_relative(parent: &OwnedHandle, name: &[u16], access: u32) -> io::Result<OwnedHandle> {
+    let bytes = u16::try_from(size_of_val(name)).map_err(|_| io::Error::from(io::ErrorKind::InvalidFilename))?;
+    let name = UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: bytes,
+        // Only read: NtCreateFile takes the name as `*const UNICODE_STRING`.
+        Buffer: name.as_ptr().cast_mut(),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: parent.as_raw_handle(),
+        ObjectName: &name,
+        // As CreateFileW asks: a folder whose files' names differ in case only is looked up as such
+        // where it says it is case-sensitive.
+        Attributes: OBJ_CASE_INSENSITIVE,
+        ..Default::default()
+    };
+    let mut handle: HANDLE = std::ptr::null_mut();
+    let mut status_block = IO_STATUS_BLOCK::default();
+    // SAFETY: `handle` and `status_block` are valid for writes; `attributes` names `parent`, an open
+    // handle borrowed for the call, and `name`, whose buffer holds the `Length` bytes it says and
+    // outlives the call; no allocation size or extended attributes are passed (null, 0).
+    // FILE_SYNCHRONOUS_IO_NONALERT is what CreateFileW gives a handle without FILE_FLAG_OVERLAPPED,
+    // which the listing's synchronous calls need, and `access` must carry the SYNCHRONIZE it needs.
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            access,
+            &attributes,
+            &mut status_block,
+            std::ptr::null(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_BACKUP_INTENT | FILE_OPEN_REPARSE_POINT,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if status < 0 {
+        return Err(nt_error(status));
+    }
+    // SAFETY: NtCreateFile succeeded, so `handle` is a new handle that nothing else owns or closes.
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+/// The 64-bit id, on its volume, of the file `handle` is open on: the one directory listings give.
+fn file_id_of(handle: &OwnedHandle) -> io::Result<i64> {
+    let mut info = FILE_INTERNAL_INFORMATION::default();
+    let mut status_block = IO_STATUS_BLOCK::default();
+    // SAFETY: `handle` is open, borrowed for the call; `info` and `status_block` are valid for
+    // writes, `info` of the size passed, which is the size FileInternalInformation writes.
+    let status = unsafe {
+        NtQueryInformationFile(
+            handle.as_raw_handle(),
+            &mut status_block,
+            (&raw mut info).cast(),
+            size_of::<FILE_INTERNAL_INFORMATION>() as u32,
+            FileInternalInformation,
+        )
+    };
+    if status < 0 {
+        return Err(nt_error(status));
+    }
+    Ok(info.IndexNumber)
 }

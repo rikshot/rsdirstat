@@ -5,6 +5,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- On Windows, walking a drive's folders takes less CPU than in 0.3.0, about 14% less kernel time
+  on a whole C: drive, and is about 10% faster. 0.3.0 opened each folder by its file id, for which
+  Windows works out the folder's path again every time; they are now opened by name, through the
+  folder they are in. Scans as administrator, which read the drive's file index, are as before.
+
 ## [0.3.0] - 2026-12-17
 
 ### Changed
@@ -277,6 +286,7 @@ Trusted Publishing) and the prebuilt-binary release. No user-facing changes.
 - Treemap: zoom navigation, color by file type or modification time, filter by
   extension/size/name, click to navigate, right-click to reveal in the file manager.
 
+[Unreleased]: https://github.com/rikshot/rsdirstat/compare/v0.3.0...HEAD
 [0.3.0]: https://github.com/rikshot/rsdirstat/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/rikshot/rsdirstat/compare/v0.1.3...v0.2.0
 [0.1.3]: https://github.com/rikshot/rsdirstat/compare/v0.1.2...v0.1.3

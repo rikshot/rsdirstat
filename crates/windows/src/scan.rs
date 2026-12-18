@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use crate::entry::{Entry, EntryKind, filetime_to_unix, may_be_ea_size, reparse_tag_by_id};
-use crate::{ScanPriority, from_wide, mft, ntfs, open_by_id, owned_handle, wide};
+use crate::{ScanPriority, file_id_of, from_wide, mft, ntfs, open_by_id, open_relative, owned_handle, wide};
 use anyhow::{Context, Result};
 use rsdirstat_core::scan::{
     DirJob, DirSink, Mft, ScanEvent, ScanOptions, Started, cpu_count, node_id, plain_path, run_scan,
@@ -164,7 +164,6 @@ pub fn scan(
         path: wide_path,
         volume: volume_serial,
         unique_file_ids,
-        nameable: true,
     };
     run_scan(scan, root, id, cancel, threads, move |dir, buffer, sink| {
         WORKER_PRIORITY.with(|priority| {
@@ -185,57 +184,71 @@ thread_local! {
 struct WinDir {
     handle: DirHandle,
     /// Its path as Windows has it (verbatim, no NUL): for telling folders apart where file ids
-    /// don't, and for opening its subfolders where they aren't opened by id. Joined from the names
-    /// listings give, which needn't be valid UTF-16 (NTFS allows an unpaired surrogate), not from
-    /// the lossy names the tree shows.
+    /// don't, for opening its subfolders where they aren't opened through it, and its last part for
+    /// opening it through its parent. Joined from the names listings give, which needn't be valid
+    /// UTF-16 (NTFS allows an unpaired surrogate), not from the lossy names the tree shows.
     path: Vec<u16>,
     /// The serial number of its volume. File ids are unique only within a volume.
     volume: u32,
     /// See `has_unique_file_ids`.
     unique_file_ids: bool,
-    /// Whether `path` names it. Not if its name, or that of a folder above it, has a `:` in it,
-    /// which Linux's NTFS drivers allow, and a path takes for a stream's.
-    nameable: bool,
 }
 
 /// A folder of the walk, open, or to be opened once a worker takes it.
 enum DirHandle {
     /// Open: the scan root, and the folders on a volume whose file ids don't identify its files
     /// (FAT, exFAT, network shares), which are opened by their paths as they are listed, to ask
-    /// which volume each is on. Shared with the folders under it that are opened by id through it.
+    /// which volume each is on.
     Open(Arc<OwnedHandle>),
-    /// A folder on a volume whose file ids identify its files, to be opened by its id (see
-    /// `open_by_id`) through `volume`, an open folder on that volume, once a worker takes it. Opened
-    /// as soon as they were listed, a folder's 100,000 subfolders would hold 100,000 kernel file
-    /// objects open until a worker got to each.
-    ById { volume: Arc<OwnedHandle>, file_id: i64 },
+    /// A folder on a volume whose file ids identify its files, listed with `file_id` in the folder
+    /// `parent` is open on, to be opened through `parent` once a worker takes it (see
+    /// `open_queued`); its name is `path[name_at..]`. Its subfolders share its handle the same way,
+    /// so a folder stays open while subfolders of it are queued, as on Unix: one handle for its
+    /// 100,000 subfolders, where opening them as they were listed would hold 100,000.
+    Queued {
+        parent: Arc<OwnedHandle>,
+        file_id: i64,
+        name_at: usize,
+    },
 }
 
-/// Open the folder at `path` that `DirHandle::ById` queued with `file_id`, through `volume`: by its
-/// id, or if that fails, by its path where that names it (`nameable`), as itself if it has become a
-/// reparse point since it was listed. A folder deleted since it was listed fails by id with whatever
-/// NTFS makes of an id no file has, which needn't be an error the scan expects, and by path with the
-/// ERROR_FILE_NOT_FOUND that it does; and should something between the scan and NTFS refuse opens by
-/// id, the walk still opens what paths can.
-fn open_queued(volume: &OwnedHandle, file_id: i64, path: &[u16], nameable: bool) -> io::Result<OwnedHandle> {
-    let by_id = open_by_id(volume, file_id, DIR_ACCESS);
-    if by_id.is_ok() || !nameable {
-        return by_id;
+/// Open the folder `DirHandle::Queued` queued as `name` with `file_id`, through `parent`, as itself
+/// if it has become a reparse point since it was listed: by its name, relative to `parent`, and
+/// otherwise by its id. By id where the name can't be passed as one (a `:`, which Linux's NTFS
+/// drivers allow in a name, is taken for a stream's), where the folder opened by the name isn't the
+/// one listed (renamed, or replaced, since), and where opening by the name fails other than as it
+/// would by id: so it is the folder listed, as if opened by id, at the cost of an open by name (see
+/// `open_relative`) and a look at its id. A folder deleted since it was listed fails by its name
+/// with the ERROR_FILE_NOT_FOUND the scan expects, where by id it fails with whatever NTFS makes of
+/// an id no file has.
+fn open_queued(parent: &OwnedHandle, file_id: i64, name: &[u16]) -> io::Result<OwnedHandle> {
+    if !name.contains(&u16::from(b':')) {
+        match open_relative(parent, name, DIR_ACCESS) {
+            Ok(handle) if file_id_of(&handle).is_ok_and(|id| id == file_id) => return Ok(handle),
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Err(error);
+            }
+            Err(_) => {}
+        }
     }
-    let mut path = path.to_vec();
-    path.push(0);
-    open_dir(&path, true)
+    open_by_id(parent, file_id, DIR_ACCESS)
 }
 
 /// The subfolder `entry` lists in `parent` as `name`, ready to be read, with its node id. Where file
-/// ids identify the folders, queued by its id, to be opened through `volume`, a handle on `parent`'s
-/// volume, once a worker takes it: opened by id, as itself, it is on `parent`'s volume, and the id
-/// its listing gives is its own. Elsewhere, opened now by its path, to ask which volume it is on:
-/// `None` if that is another than `root_volume` while `cross_filesystems` is off, and the error if
-/// it can't be opened or asked.
+/// ids identify the folders, queued with its id, to be opened through `handle`, the handle `parent`
+/// is listed through, once a worker takes it: opened through its parent, as itself, it is on
+/// `parent`'s volume, and the id its listing gives is its own. Elsewhere, opened now by its path, to
+/// ask which volume it is on: `None` if that is another than `root_volume` while `cross_filesystems`
+/// is off, and the error if it can't be opened or asked.
 fn open_child(
     parent: &WinDir,
-    volume: &Arc<OwnedHandle>,
+    handle: &Arc<OwnedHandle>,
     entry: &Listed,
     name: &[u16],
     root_volume: u32,
@@ -247,21 +260,21 @@ fn open_child(
     if path.last() != Some(&separator) {
         path.push(separator);
     }
+    let name_at = path.len();
     path.extend_from_slice(name);
-    let nameable = parent.nameable && !name.contains(&u16::from(b':'));
     if parent.unique_file_ids
         && let Some(file_id) = usable_file_id(entry.file_id as u64)
     {
         let id = folder_id(parent.volume, file_id, true, &path);
         let child = WinDir {
-            handle: DirHandle::ById {
-                volume: Arc::clone(volume),
+            handle: DirHandle::Queued {
+                parent: Arc::clone(handle),
                 file_id: entry.file_id,
+                name_at,
             },
             path,
             volume: parent.volume,
             unique_file_ids: true,
-            nameable,
         };
         return Ok(Some((id, child)));
     }
@@ -296,7 +309,6 @@ fn open_child(
         path,
         volume,
         unique_file_ids,
-        nameable,
     };
     Ok(Some((id, child)))
 }
@@ -386,7 +398,8 @@ fn listed_entries(buffer: &[u8]) -> impl Iterator<Item = Listed<'_>> {
     })
 }
 
-/// Read one folder of the walk: open it if it is queued by id, then list it (see `list`).
+/// Read one folder of the walk: open it if it is queued (see `open_queued`), then list it (see
+/// `list`).
 fn read_dir(
     dir: &DirJob<WinDir>,
     buffer: &mut [u8],
@@ -396,14 +409,18 @@ fn read_dir(
 ) {
     let dir = &dir.handle;
     let opened;
-    // The handle to list it through, and one on its volume to queue its subfolders' by-id opens
-    // through, which stays open until they are read.
-    let (listing, volume) = match &dir.handle {
-        DirHandle::Open(handle) => (&**handle, handle),
-        DirHandle::ById { volume, file_id } => match open_queued(volume, *file_id, &dir.path, dir.nameable) {
+    // The handle to list it through, shared with the subfolders it queues to be opened through it,
+    // which keep it open until they are read.
+    let handle = match &dir.handle {
+        DirHandle::Open(handle) => handle,
+        DirHandle::Queued {
+            parent,
+            file_id,
+            name_at,
+        } => match open_queued(parent, *file_id, &dir.path[*name_at..]) {
             Ok(handle) => {
-                opened = handle;
-                (&opened, volume)
+                opened = Arc::new(handle);
+                &opened
             }
             // Left out as it would have been had it been opened when it was listed: quietly if the
             // walk may not open it or it has gone since, reported if the error isn't one the scan
@@ -417,7 +434,7 @@ fn read_dir(
     // Each entry's name as listed, reused from one entry to the next.
     let mut name_units: Vec<u16> = Vec::new();
     loop {
-        match list(listing, buffer) {
+        match list(handle, buffer) {
             Ok(true) => {}
             Ok(false) => break,
             Err(error) => {
@@ -446,11 +463,11 @@ fn read_dir(
                 && may_be_ea_size(reparse_tag)
                 && dir.unique_file_ids
             {
-                reparse_tag = reparse_tag_by_id(listing, entry.file_id).unwrap_or(reparse_tag);
+                reparse_tag = reparse_tag_by_id(handle, entry.file_id).unwrap_or(reparse_tag);
             }
             match Entry::listed(entry.attributes, reparse_tag, entry.end_of_file, entry.allocation_size).kind() {
                 EntryKind::Directory => {
-                    match open_child(dir, volume, &entry, &name_units, root_volume_serial, cross_filesystems) {
+                    match open_child(dir, handle, &entry, &name_units, root_volume_serial, cross_filesystems) {
                         Ok(Some((id, child))) => sink.dir(id, &name, child),
                         Ok(None) => {}
                         Err(error) => sink.entry_failed(&error, format_args!("can't open {name}")),
@@ -676,15 +693,16 @@ mod tests {
         names
     }
 
-    /// The walk opens every folder it finds on NTFS by its id, through a handle on its volume, and
-    /// lists it through what that gives. A folder gone since it was listed then fails by path too,
-    /// as one that isn't there (or, while something still has it open, is being deleted): errors
-    /// that leave it out quietly.
+    /// The walk opens every folder it finds on NTFS through its parent's handle, and lists it through
+    /// what that gives: by its name, and by its id where the name can't be passed as one or names
+    /// another folder now. A folder gone since it was listed fails as one that isn't there (or,
+    /// while something still has it open, is being deleted): errors that leave it out quietly.
     #[test]
-    fn a_folder_opened_by_its_id_can_be_listed() {
-        let scratch = Scratch(std::env::temp_dir().join(format!("rsdirstat-by-id-{}", std::process::id())));
+    fn a_queued_folder_is_opened_through_its_parent() {
+        let scratch = Scratch(std::env::temp_dir().join(format!("rsdirstat-queued-{}", std::process::id())));
         let _ = std::fs::remove_dir_all(&scratch.0);
         std::fs::create_dir_all(scratch.0.join("child")).unwrap();
+        std::fs::create_dir(scratch.0.join("other")).unwrap();
         std::fs::create_dir(scratch.0.join("gone")).unwrap();
         std::fs::write(scratch.0.join("child").join("file.txt"), "hello").unwrap();
         let root = std::fs::canonicalize(&scratch.0).unwrap();
@@ -696,22 +714,35 @@ mod tests {
         let mut raw = vec![0u8; 64 * 1024 + 8];
         let start = raw.as_ptr().align_offset(8);
         let buffer = &mut raw[start..start + 64 * 1024];
+        let name = |text: &str| -> Vec<u16> { text.encode_utf16().collect() };
 
-        let child = open_by_id(&parent, listed_id(&parent, "child", buffer), DIR_ACCESS).unwrap();
-        assert!(listed_names(&child, buffer).contains(&"file.txt".to_owned()));
-        let (volume, _) = get_volume_and_id(&child).unwrap();
-        assert_eq!(volume, get_volume_and_id(&parent).unwrap().0);
+        let child_id = listed_id(&parent, "child", buffer);
+        // By its name, by its id where its name has a `:`, and by its id where its name is now
+        // another folder's: each time the folder listed.
+        for listed_as in ["child", "child:stream", "other"] {
+            let child = open_queued(&parent, child_id, &name(listed_as)).unwrap();
+            assert_eq!(file_id_of(&child).unwrap(), child_id, "{listed_as}");
+            assert!(
+                listed_names(&child, buffer).contains(&"file.txt".to_owned()),
+                "{listed_as}"
+            );
+            let (volume, _) = get_volume_and_id(&child).unwrap();
+            assert_eq!(volume, get_volume_and_id(&parent).unwrap().0, "{listed_as}");
+        }
+        // Not a folder: a file in its place.
+        std::fs::write(scratch.0.join("file"), "").unwrap();
+        let error = open_relative(&parent, &name("file"), DIR_ACCESS).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotADirectory, "{error}");
 
         // Reopen the parent, to list it from the start again.
         let parent = open_dir(&wide(&root), false).unwrap();
         let gone = listed_id(&parent, "gone", buffer);
         std::fs::remove_dir(scratch.0.join("gone")).unwrap();
-        let path: Vec<u16> = root.join("gone").as_os_str().encode_wide().collect();
-        let error = open_queued(&parent, gone, &path, true).unwrap_err();
+        let error = open_queued(&parent, gone, &name("gone")).unwrap_err();
         assert!(
             matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied),
             "{error}"
         );
-        assert!(open_queued(&parent, gone, &path, false).is_err());
+        assert!(open_queued(&parent, gone, &name("gone:stream")).is_err());
     }
 }
