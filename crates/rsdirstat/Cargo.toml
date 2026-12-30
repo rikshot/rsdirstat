@@ -32,7 +32,7 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 clap.workspace = true
 data-encoding = "2"
 getrandom = "0.4"
-mimalloc = "0.1"
+mimalloc = "3.7"
 # On Windows, open the browser with ShellExecuteExW rather than by starting PowerShell.
 open = { version = "5", features = ["shellexecute-on-windows"] }
 parking_lot = "0.12"
